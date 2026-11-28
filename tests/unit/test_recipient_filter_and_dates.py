@@ -36,6 +36,23 @@ UTC = timezone.utc
 DENVER = timezone(timedelta(hours=-7))
 
 
+@pytest.fixture(autouse=True)
+def _a_clock_west_of_utc(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Run every test here as if the machine were in Denver.
+
+    On a machine set to UTC (a CI runner, usually) the local day and the
+    server's day are the same, and a version that still used local days
+    would pass. Pinning a zone west of UTC makes the two differ.
+    """
+    import time
+
+    monkeypatch.setenv("TZ", "America/Denver")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
 # --------------------------------------------------------------- recipient
 
 
@@ -225,6 +242,100 @@ class TestWindowsUseTheServersDay:
         assert counts == {date(2025, 7, 6): 1, date(2025, 7, 7): 1}
         assert seen == [False]
         assert client.normalise_times is True
+
+
+class TestMovePreviewReportsTheServersDay:
+    def test_dates_fall_inside_the_range_that_was_asked_for(self) -> None:
+        """The field-test symptom: a range starting on the 7th was previewed
+        and reported its oldest message as the 6th, because 02:00 UTC on the
+        7th is the evening of the 6th in Denver."""
+        from tests.unit.test_query_moves import FakeConnector as MoveConnector
+        from tests.unit.test_query_moves import _client as move_client
+
+        when = datetime(2025, 7, 7, 2, 0, tzinfo=UTC)
+        local = when.astimezone().replace(tzinfo=None)
+        assert local.date() == date(2025, 7, 6)  # the zone pin is in force
+        client = move_client([1], dates={1: local})
+        client.normalise_times = True
+        real_fetch = client.fetch.side_effect
+        seen: list[bool] = []
+
+        def fetch(chunk: list[int], parts: list[str]) -> dict[int, dict[bytes, Any]]:
+            seen.append(client.normalise_times)
+            client._received = {1: local if client.normalise_times else when}
+            return real_fetch(chunk, parts)
+
+        client.fetch.side_effect = fetch
+        out = qm.preview(
+            MoveConnector(client), qm.PreviewStore(),
+            account="iCloud", source_mailbox="News", destination_mailbox="_To Delete",
+            selector=qm.Selector(date_from="2025-07-07", date_to="2025-07-31"),
+        )
+        assert out["oldest_date"] == "2025-07-07"
+        assert out["newest_date"] == "2025-07-07"
+        assert seen == [False]
+        assert client.normalise_times is True  # put back for the next user
+
+    def test_header_dates_outside_the_range_are_still_counted(self) -> None:
+        from tests.unit.test_query_moves import FakeConnector as MoveConnector
+        from tests.unit.test_query_moves import _client as move_client
+
+        client = move_client([1, 2], dates={1: datetime(2025, 6, 1), 2: datetime(2025, 7, 9)})
+        client._received = {
+            1: datetime(2025, 7, 8, 12, 0, tzinfo=UTC),  # sent in June, arrived in July
+            2: datetime(2025, 7, 9, 12, 0, tzinfo=UTC),
+        }
+        out = qm.preview(
+            MoveConnector(client), qm.PreviewStore(),
+            account="iCloud", source_mailbox="News", destination_mailbox="_To Delete",
+            selector=qm.Selector(date_from="2025-07-07", date_to="2025-07-31"),
+        )
+        assert out["oldest_date"] == "2025-07-08"
+        assert out["header_dates_outside_window"] == 1
+
+    def test_the_real_preview_searches_by_recipient(self) -> None:
+        from tests.unit.test_query_moves import FakeConnector as MoveConnector
+        from tests.unit.test_query_moves import _client as move_client
+
+        client = move_client([1])
+        qm.preview(
+            MoveConnector(client), qm.PreviewStore(),
+            account="iCloud", source_mailbox="News", destination_mailbox="_To Delete",
+            selector=qm.Selector(recipient_contains=OWEN),
+        )
+        searched = [call.args[0] for call in client.search.call_args_list]
+        assert ["OR", "TO", OWEN, "CC", OWEN, "UNDELETED"] in searched
+        assert ["OR", "TO", OWEN, "CC", OWEN, "DELETED"] in searched
+
+
+class TestWireForm:
+    def test_the_search_the_server_receives(self) -> None:
+        """Pin what imapclient puts on the wire: OR must take exactly the two
+        terms after it, with the other filters ANDed around it."""
+        from imapclient.imapclient import _normalise_search_criteria
+
+        criteria = [
+            *qm.build_criteria(qm.Selector(
+                sender_contains="a@x.com", recipient_contains=OWEN, date_to="2026-05-16",
+            )),
+            "UNDELETED",
+        ]
+        wire = b" ".join(_normalise_search_criteria(criteria, None))
+        assert wire == (
+            b"FROM a@x.com BEFORE 17-May-2026 OR TO " + OWEN.encode()
+            + b" CC " + OWEN.encode() + b" UNDELETED"
+        )
+
+
+class TestInterruptionsDropTheConnection:
+    def test_the_pool_recognises_every_interruption(self) -> None:
+        """The pool drops a connection only for errors it knows. These carry
+        a partial answer out of a session whose connection has just failed,
+        and must be among them or the dead connection is handed out again."""
+        from apple_mail_fast_mcp.imap_connector import _POOL_INVALIDATE_EXCS
+
+        for error in (qm._WindowsInterrupted({}), ax._WindowsInterrupted({}), ss._Interrupted()):
+            assert isinstance(error, _POOL_INVALIDATE_EXCS)
 
 
 def _aware_message(uid: int, when: datetime) -> dict[str, Any]:

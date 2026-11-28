@@ -120,8 +120,13 @@ def _ranked(counts: Counter[str], by: str) -> list[tuple[str, int]]:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
-class _Interrupted(Exception):
-    """The connection broke part-way through; what was counted is kept."""
+class _Interrupted(OSError):
+    """The connection broke part-way through; what was counted is kept.
+
+    An ``OSError`` on purpose: the connection pool drops a connection only
+    when one of the errors it knows leaves the session, and this one must
+    make it drop the broken connection.
+    """
 
 
 @dataclass

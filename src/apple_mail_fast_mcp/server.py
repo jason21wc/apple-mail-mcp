@@ -1833,9 +1833,10 @@ def preview_move_by_query(
         ``approx_matched`` is an estimate, and a range marked ``over_limit``
         holds a single day (its ``day``) that needs another filter. ``windows_unavailable``
         appears instead when the ranges could not be worked out);
-        ``oldest_date`` / ``newest_date`` (header dates);
-        ``header_dates_outside_window`` (date filters use the server's
-        received date, so a few header dates can fall outside the window);
+        ``oldest_date`` / ``newest_date`` (the server's received dates, the
+        same ones the date filters use, so they fall inside the window);
+        ``header_dates_outside_window`` (how many messages carry a Date
+        header outside the window: sent earlier, delivered later);
         ``distinct_senders``; ``senders`` (up to 50, with counts);
         ``other_senders_count``; ``expires_in_seconds``;
         ``max_per_commit_call``; ``commit_time_budget_seconds``;

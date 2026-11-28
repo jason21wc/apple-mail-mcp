@@ -170,7 +170,7 @@ def pack_windows(
     needs another filter.
 
     A day observed outside the caller's bounds (a message near midnight,
-    bucketed under the neighbouring local day) is counted under the nearest
+    held by the server under a neighbouring day) is counted under the nearest
     day inside them, so no range ever starts after it ends.
     """
     lower = date.fromisoformat(date_from) if date_from else None

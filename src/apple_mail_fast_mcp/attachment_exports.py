@@ -929,7 +929,7 @@ def _text(value: str) -> str:
     )
 
 
-class _WindowsInterrupted(Exception):
+class _WindowsInterrupted(OSError):  # an OSError so the pool drops the connection
     def __init__(self, result: dict[str, Any]) -> None:
         super().__init__("connection lost while reading received dates")
         self.result = result
@@ -965,7 +965,7 @@ def preview(
     if selector.sender_not_contains or selector.read_status is not None or (
         selector.is_flagged is not None
     ):
-        raise ValueError("exports filter by sender, subject and date only")
+        raise ValueError("exports filter by sender, recipient, subject and date only")
     criteria = build_criteria(selector)
     try:
         return _preview(
@@ -1469,6 +1469,10 @@ def _export_one(
 
 def _message_columns(fields: dict[str, Any]) -> dict[str, Any]:
     when = fields.get("received_at") or fields.get("received")
+    if when is not None and when.tzinfo is not None:
+        # In UTC, so the same moment is the same text whichever offset the
+        # server happens to report it in: a rerun matches rows by this.
+        when = when.astimezone(timezone.utc)
     return {
         "message_id": fields["message_id"],
         "subject": fields["subject"],
