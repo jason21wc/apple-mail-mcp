@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 from imapclient.exceptions import IMAPClientAbortError
 
+from .date_windows import local_naive, server_day, server_times
 from .imap_connector import (
     _build_search_criteria,
     _decode_mime_header,
@@ -31,7 +32,7 @@ from .imap_connector import (
     _reject_control_chars,
     _search_charset,
 )
-from .query_moves import _socket_timeout
+from .query_moves import _socket_timeout, recipient_criteria
 from .utils import address_domain, extract_address
 
 GROUPINGS = ("address", "domain", "subject", "day")
@@ -103,8 +104,10 @@ def _group_key(by: str, envelope: Any, received: Any) -> str:
     if by == "subject":
         return normalize_subject(_decode_mime_header(getattr(envelope, "subject", None)))
     if by == "day":
-        when = received if isinstance(received, datetime) else getattr(envelope, "date", None)
-        return when.date().isoformat() if isinstance(when, datetime) else "(no date)"
+        # The server's day, which is the one its date filters use: a count
+        # for a date range then never shows a day outside that range.
+        day = server_day(received) or server_day(getattr(envelope, "date", None))
+        return day.isoformat() if day else "(no date)"
     address = extract_address(_format_sender(envelope)) if envelope is not None else ""
     if by == "domain":
         return address_domain(address) or NO_SENDER
@@ -117,8 +120,13 @@ def _ranked(counts: Counter[str], by: str) -> list[tuple[str, int]]:
     return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
 
 
-class _Interrupted(Exception):
-    """The connection broke part-way through; what was counted is kept."""
+class _Interrupted(OSError):
+    """The connection broke part-way through; what was counted is kept.
+
+    An ``OSError`` on purpose: the connection pool drops a connection only
+    when one of the errors it knows leaves the session, and this one must
+    make it drop the broken connection.
+    """
 
 
 @dataclass
@@ -143,11 +151,8 @@ class _Tally:
         if envelope is None:
             return
         received = data.get(b"INTERNALDATE")
-        if (
-            received_since is not None
-            and isinstance(received, datetime)
-            and received < received_since
-        ):
+        local = local_naive(received)  # the hours window is on this clock
+        if received_since is not None and local is not None and local < received_since:
             self.too_old += 1
             return
         self.scanned += 1
@@ -169,6 +174,7 @@ def summarize(
     subject_contains: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
+    recipient_contains: str | None = None,
     received_since: datetime | None = None,
     scan_limit: int = MAX_SCAN,
     group_limit: int = 50,
@@ -199,12 +205,20 @@ def summarize(
         sender_contains, subject_contains, None, None,
         date_from=date_from, date_to=date_to,
     )
+    recipient = recipient_criteria(recipient_contains)
+    if recipient:
+        # With no other filter the builder returns ALL, which adds nothing.
+        criteria = [*(criteria if criteria != ["ALL"] else []), *recipient]
     charset = _search_charset(criteria)
 
     tally = _Tally()
     started = clock()
     try:
-        with connector._session() as client, _socket_timeout(client):
+        with (
+            connector._session() as client,
+            _socket_timeout(client),
+            server_times(client),
+        ):
             client.select_folder(mailbox, readonly=True)
             found = client.search(criteria, charset) if charset else client.search(criteria)
             tally.uids = sorted((int(u) for u in found), reverse=True)

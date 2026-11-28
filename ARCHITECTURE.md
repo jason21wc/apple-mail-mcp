@@ -134,6 +134,17 @@ from the downloaded message. The export's lock now lives under the app data
 directory, named for the folder's device and inode, so the manifest is the
 only file it adds to the save directory.
 
+Two more from the same test (2026-11-27). The fork-local query tools
+(`preview_move_by_query`, `preview_attachment_export`, and `get_statistics`
+on its IMAP-only path) take `recipient_contains`, sent to the server as
+`OR TO x CC x`; `search_messages` does not, because its AppleScript side
+lives in `mail_connector.py` (ADR-3). And those tools now read times as the
+server sent them (`date_windows.server_times`) instead of letting imapclient
+convert to local time: the server's SINCE/BEFORE compare its own date, so
+date ranges, reported dates, day counts and the manifest's `date_received`
+all use that one clock. Only the `{received}` / `{sent}` file-name tokens
+stay in local time.
+
 Why it is fork-local rather than proposed upstream first (ADR-2): it was
 needed now for a one-off backlog, and it builds on `query_moves.py`, which is
 itself not upstream yet. It is a candidate to propose together with that.

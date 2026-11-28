@@ -268,8 +268,9 @@ recent matching messages; ``window_fully_covered`` is ``False`` when
 there were more, or when the time budget ran out, so the numbers are a
 recent sample rather than a silent truncation.
 
-``by="subject"``, ``by="day"`` and any ``scan_limit`` above 500 read
-over IMAP only, in bounded chunks. They fail with ``imap_required``
+``by="subject"``, ``by="day"``, ``recipient_contains`` and any
+``scan_limit`` above 500 read over IMAP only, in bounded chunks. Days
+there are the server's days, the same ones the date filters use. They fail with ``imap_required``
 rather than fall back to AppleScript, which can leave Mail.app
 unresponsive on a large mailbox. On a mailbox of tens of thousands,
 keep the date range narrow.
@@ -286,6 +287,7 @@ keep the date range narrow.
 - `scan_limit` (integer, optional) (default: 500): Most messages counted (default 500, at most 20,000).
 - `sender_contains` (string, optional): Only messages whose sender contains this. Use a full address on iCloud; its search can miss domain fragments.
 - `subject_contains` (string, optional): Only messages whose subject contains this.
+- `recipient_contains` (string, optional): Only messages with this text in To or Cc. Reads over IMAP only, like by="subject".
 
 ### get_template
 
@@ -424,6 +426,7 @@ you preview each range in turn.
 - `subject_date_format` (string, optional): Layout of the ``date`` group, for example "%d%b%y" for 04May26.
 - `if_exists` (string, optional) (default: 'skip'): What to do when a different file is already at the target name: "skip" (default; reported as a name collision), "suffix" (save as "name (2).ext") or "overwrite". A file with identical content is never written twice, whatever this is.
 - `manifest_only` (boolean, optional) (default: False): List the matching messages in the manifest and save no files. The commit writes rows with status "listed" from the headers the preview already read (message id, subject, received date, sender, to, cc) and downloads no message, so thousands of messages take one or two commit calls. The naming options and if_exists do not apply.
+- `recipient_contains` (string, optional): Only messages with this text in To or Cc (for mail where someone is a recipient, not the sender). Use a full address on iCloud.
 
 ### preview_move_by_query
 
@@ -452,6 +455,7 @@ IMAP only. Not available for Gmail accounts.
 - `date_to` (string, optional): Inclusive upper bound, YYYY-MM-DD.
 - `read_status` (boolean, optional): Only read (true) or unread (false) messages.
 - `is_flagged` (boolean, optional): Only flagged (true) or unflagged (false) messages.
+- `recipient_contains` (string, optional): Only messages with this text in To or Cc (for mail where someone is a recipient, not the sender). Use a full address on iCloud.
 
 ### render_template
 

@@ -162,6 +162,8 @@ class Selector:
 
     sender_contains: str | None = None
     sender_not_contains: tuple[str, ...] = ()
+    # Matches a message with this text in To or in Cc.
+    recipient_contains: str | None = None
     subject_contains: str | None = None
     date_from: str | None = None
     date_to: str | None = None
@@ -200,13 +202,30 @@ def build_criteria(selector: Selector) -> list[Any]:
         date_from=selector.date_from,
         date_to=selector.date_to,
     )
+    recipient = recipient_criteria(selector.recipient_contains)
     if criteria == ["ALL"]:
-        raise ValueError(
-            "the selector needs at least one of sender_contains, "
-            "subject_contains, date_from, date_to, read_status or is_flagged; "
-            "exclusions alone would select nearly the whole mailbox"
-        )
-    return criteria
+        if not recipient:
+            raise ValueError(
+                "the selector needs at least one of sender_contains, "
+                "recipient_contains, subject_contains, date_from, date_to, "
+                "read_status or is_flagged; exclusions alone would select "
+                "nearly the whole mailbox"
+            )
+        criteria = []
+    return [*criteria, *recipient]
+
+
+def recipient_criteria(value: str | None) -> list[Any]:
+    """IMAP SEARCH terms for "this text is in To or in Cc" (empty if unset).
+
+    A blank value is an error, never "no filter", for the same reason as the
+    other filters: dropping it would silently widen the selection.
+    """
+    if value is None:
+        return []
+    _require_text(value, "recipient_contains")
+    _reject_control_chars(value, "recipient_contains")
+    return ["OR", "TO", value, "CC", value]
 
 
 def _is_excluded(sender: str, terms: tuple[str, ...]) -> bool:
@@ -537,20 +556,31 @@ def _header_date(envelope: Any) -> date | None:
 
 def _read_senders(
     client: Any, uids: list[int]
-) -> dict[int, tuple[str, date | None]]:
-    """Sender and header date of each message, by UID."""
-    found: dict[int, tuple[str, date | None]] = {}
-    for chunk in _chunks(uids, FETCH_CHUNK):
-        for uid, data in client.fetch(chunk, ["ENVELOPE"]).items():
-            envelope = data.get(b"ENVELOPE")
-            if envelope is not None:
-                found[int(uid)] = (_format_sender(envelope), _header_date(envelope))
+) -> dict[int, tuple[str, date | None, date | None]]:
+    """Sender, received day and header day of each message, by UID.
+
+    The received day is the server's own (read inside ``server_times``): it
+    is the day the date filters compare, so the dates a preview reports
+    fall inside the range that was asked for. The header day is what the
+    sender wrote, kept to count how many of those fall outside it.
+    """
+    found: dict[int, tuple[str, date | None, date | None]] = {}
+    with date_windows.server_times(client):
+        for chunk in _chunks(uids, FETCH_CHUNK):
+            fetched = client.fetch(chunk, ["ENVELOPE", "INTERNALDATE"])
+            for uid, data in fetched.items():
+                envelope = data.get(b"ENVELOPE")
+                if envelope is None:
+                    continue
+                header = _header_date(envelope)
+                received = date_windows.server_day(data.get(b"INTERNALDATE")) or header
+                found[int(uid)] = (_format_sender(envelope), received, header)
     return found
 
 
 def _apply_exclusions(
     uids: list[int],
-    read: dict[int, tuple[str, date | None]],
+    read: dict[int, tuple[str, date | None, date | None]],
     terms: tuple[str, ...],
 ) -> tuple[list[int], int, int]:
     """Drop excluded senders. Returns (kept, excluded, unreadable).
@@ -563,7 +593,7 @@ def _apply_exclusions(
     kept: list[int] = []
     excluded = unreadable = 0
     for uid in uids:
-        sender = read.get(uid, ("", None))[0]
+        sender = read.get(uid, ("", None, None))[0]
         if not sender:
             unreadable += 1
         elif _is_excluded(sender, terms):
@@ -574,15 +604,18 @@ def _apply_exclusions(
 
 
 def _summarize(
-    read: dict[int, tuple[str, date | None]], uids: list[int], selector: Selector
+    read: dict[int, tuple[str, date | None, date | None]],
+    uids: list[int],
+    selector: Selector,
 ) -> dict[str, Any]:
     rows = [{"sender": read[u][0]} for u in uids if u in read]
     dates = [d for u in uids if u in read and (d := read[u][1]) is not None]
+    headers = [d for u in uids if u in read and (d := read[u][2]) is not None]
 
     lower = date.fromisoformat(selector.date_from) if selector.date_from else None
     upper = date.fromisoformat(selector.date_to) if selector.date_to else None
     outside = sum(
-        1 for d in dates
+        1 for d in headers
         if (lower is not None and d < lower) or (upper is not None and d > upper)
     )
     ranked = rank_senders(rows, "address", max(len(rows), 1))
@@ -624,7 +657,7 @@ def preview(
         return {**lost.result, "windows_unavailable": True}
 
 
-class _WindowsInterrupted(Exception):
+class _WindowsInterrupted(OSError):  # an OSError so the pool drops the connection
     """The connection broke while date ranges were being worked out.
 
     Carries the over-the-ceiling answer already built. It is raised through

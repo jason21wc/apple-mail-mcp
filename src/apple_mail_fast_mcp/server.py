@@ -1789,6 +1789,7 @@ def preview_move_by_query(
     date_to: str | None = None,
     read_status: bool | None = None,
     is_flagged: bool | None = None,
+    recipient_contains: str | None = None,
 ) -> dict[str, Any]:
     """
     Preview a bulk move chosen by filters instead of message ids. Changes nothing.
@@ -1816,10 +1817,13 @@ def preview_move_by_query(
         date_to: Inclusive upper bound, YYYY-MM-DD.
         read_status: Only read (true) or unread (false) messages.
         is_flagged: Only flagged (true) or unflagged (false) messages.
+        recipient_contains: Only messages with this text in To or Cc (for
+            mail where someone is a recipient, not the sender). Use a full
+            address on iCloud.
 
-        At least one of sender_contains, subject_contains, date_from, date_to,
-        read_status or is_flagged is required. A blank value is an error, not
-        "no filter".
+        At least one of sender_contains, recipient_contains,
+        subject_contains, date_from, date_to, read_status or is_flagged is
+        required. A blank value is an error, not "no filter".
 
     Returns:
         ``matched`` (count); ``preview_id`` (null when nothing matched or the
@@ -1829,9 +1833,10 @@ def preview_move_by_query(
         ``approx_matched`` is an estimate, and a range marked ``over_limit``
         holds a single day (its ``day``) that needs another filter. ``windows_unavailable``
         appears instead when the ranges could not be worked out);
-        ``oldest_date`` / ``newest_date`` (header dates);
-        ``header_dates_outside_window`` (date filters use the server's
-        received date, so a few header dates can fall outside the window);
+        ``oldest_date`` / ``newest_date`` (the server's received dates, the
+        same ones the date filters use, so they fall inside the window);
+        ``header_dates_outside_window`` (how many messages carry a Date
+        header outside the window: sent earlier, delivered later);
         ``distinct_senders``; ``senders`` (up to 50, with counts);
         ``other_senders_count``; ``expires_in_seconds``;
         ``max_per_commit_call``; ``commit_time_budget_seconds``;
@@ -1867,6 +1872,7 @@ def preview_move_by_query(
             date_to=date_to,
             read_status=read_status,
             is_flagged=is_flagged,
+            recipient_contains=recipient_contains,
         )
         result = query_moves.preview(
             query_moves.connector_for(mail, account),
@@ -2097,6 +2103,7 @@ async def preview_attachment_export(
     subject_date_format: str | None = None,
     if_exists: str = "skip",
     manifest_only: bool = False,
+    recipient_contains: str | None = None,
 ) -> dict[str, Any]:
     """Preview a bulk attachment export chosen by filters. Writes nothing.
 
@@ -2157,9 +2164,13 @@ async def preview_attachment_export(
             date, sender, to, cc) and downloads no message, so thousands of
             messages take one or two commit calls. The naming options and
             if_exists do not apply.
+        recipient_contains: Only messages with this text in To or Cc (for
+            mail where someone is a recipient, not the sender). Use a full
+            address on iCloud.
 
-        At least one of sender_contains, subject_contains, date_from or
-        date_to is required. A blank value is an error, not "no filter".
+        At least one of sender_contains, recipient_contains,
+        subject_contains, date_from or date_to is required. A blank value is
+        an error, not "no filter".
 
     Returns:
         ``matched`` (messages found); ``to_export``; ``already_exported``
@@ -2211,6 +2222,7 @@ async def preview_attachment_export(
         )
         selector = query_moves.Selector(
             sender_contains=sender_contains,
+            recipient_contains=recipient_contains,
             subject_contains=subject_contains,
             date_from=date_from,
             date_to=date_to,
@@ -2514,6 +2526,7 @@ def _grouped_statistics(
     scan_limit: int,
     sender_contains: str | None,
     subject_contains: str | None,
+    recipient_contains: str | None = None,
 ) -> dict[str, Any]:
     """The IMAP-only side of ``get_statistics`` (fork-local).
 
@@ -2543,6 +2556,7 @@ def _grouped_statistics(
             by=by,
             sender_contains=sender_contains,
             subject_contains=subject_contains,
+            recipient_contains=recipient_contains,
             date_from=search_from,
             date_to=date_to,
             received_since=since,
@@ -2608,6 +2622,7 @@ def get_statistics(
     scan_limit: int = 500,
     sender_contains: str | None = None,
     subject_contains: str | None = None,
+    recipient_contains: str | None = None,
 ) -> dict[str, Any]:
     """Count what a mailbox holds, grouped, without returning the messages.
 
@@ -2624,8 +2639,9 @@ def get_statistics(
     there were more, or when the time budget ran out, so the numbers are a
     recent sample rather than a silent truncation.
 
-    ``by="subject"``, ``by="day"`` and any ``scan_limit`` above 500 read
-    over IMAP only, in bounded chunks. They fail with ``imap_required``
+    ``by="subject"``, ``by="day"``, ``recipient_contains`` and any
+    ``scan_limit`` above 500 read over IMAP only, in bounded chunks. Days
+    there are the server's days, the same ones the date filters use. They fail with ``imap_required``
     rather than fall back to AppleScript, which can leave Mail.app
     unresponsive on a large mailbox. On a mailbox of tens of thousands,
     keep the date range narrow.
@@ -2645,6 +2661,8 @@ def get_statistics(
         sender_contains: Only messages whose sender contains this. Use a full
             address on iCloud; its search can miss domain fragments.
         subject_contains: Only messages whose subject contains this.
+        recipient_contains: Only messages with this text in To or Cc. Reads
+            over IMAP only, like by="subject".
 
     Returns:
         ``{"success": True, "statistics": {account, mailbox, window, by,
@@ -2687,7 +2705,13 @@ def get_statistics(
             f"(by={by}, within_hours={received_within_hours}, scan_limit={scan_limit})"
         )
 
-        if by in ("subject", "day") or scan_limit > _STATISTICS_SEARCH_PATH_LIMIT:
+        if (
+            by in ("subject", "day")
+            or scan_limit > _STATISTICS_SEARCH_PATH_LIMIT
+            # The ordinary search path has no recipient filter. Leaving the
+            # filter off there would silently count more than was asked for.
+            or recipient_contains is not None
+        ):
             return _grouped_statistics(
                 account=account,
                 mailbox=mailbox,
@@ -2699,6 +2723,7 @@ def get_statistics(
                 scan_limit=scan_limit,
                 sender_contains=sender_contains,
                 subject_contains=subject_contains,
+                recipient_contains=recipient_contains,
             )
 
         rows = mail.search_messages(

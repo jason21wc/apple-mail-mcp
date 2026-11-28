@@ -79,6 +79,7 @@ def _client(
     client._dest_origin = {}  # destination UID -> the source UID it copies
     client._dest_deleted = set()  # copies flagged \\Deleted in the destination
     client._mids = {}  # source UID -> Message-ID, where a test sets one
+    client._received = {}  # source UID -> received time, where it differs from the header
     client._dest_name = None
     client._next_dest_uid = 1000
     # imaplib files response codes here; imapclient's copy() does not return
@@ -149,14 +150,16 @@ def _client(
             if uid not in present:
                 continue
             if "INTERNALDATE" in parts:
-                out[uid] = {b"INTERNALDATE": (dates or {}).get(uid, when)}
-            if "ENVELOPE" in parts:
-                sender = (senders or {}).get(uid, "news@example.com")
                 out[uid] = {
-                    b"ENVELOPE": _envelope(
-                        sender, (dates or {}).get(uid, when), message_id(uid)
+                    b"INTERNALDATE": (client._received or {}).get(
+                        uid, (dates or {}).get(uid, when)
                     )
                 }
+            if "ENVELOPE" in parts:
+                sender = (senders or {}).get(uid, "news@example.com")
+                out.setdefault(uid, {})[b"ENVELOPE"] = _envelope(
+                    sender, (dates or {}).get(uid, when), message_id(uid)
+                )
         return out
 
     def move(chunk: list[int], dest: str) -> None:
