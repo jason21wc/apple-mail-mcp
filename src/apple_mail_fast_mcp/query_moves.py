@@ -162,6 +162,8 @@ class Selector:
 
     sender_contains: str | None = None
     sender_not_contains: tuple[str, ...] = ()
+    # Matches a message with this text in To or in Cc.
+    recipient_contains: str | None = None
     subject_contains: str | None = None
     date_from: str | None = None
     date_to: str | None = None
@@ -200,13 +202,30 @@ def build_criteria(selector: Selector) -> list[Any]:
         date_from=selector.date_from,
         date_to=selector.date_to,
     )
+    recipient = recipient_criteria(selector.recipient_contains)
     if criteria == ["ALL"]:
-        raise ValueError(
-            "the selector needs at least one of sender_contains, "
-            "subject_contains, date_from, date_to, read_status or is_flagged; "
-            "exclusions alone would select nearly the whole mailbox"
-        )
-    return criteria
+        if not recipient:
+            raise ValueError(
+                "the selector needs at least one of sender_contains, "
+                "recipient_contains, subject_contains, date_from, date_to, "
+                "read_status or is_flagged; exclusions alone would select "
+                "nearly the whole mailbox"
+            )
+        criteria = []
+    return [*criteria, *recipient]
+
+
+def recipient_criteria(value: str | None) -> list[Any]:
+    """IMAP SEARCH terms for "this text is in To or in Cc" (empty if unset).
+
+    A blank value is an error, never "no filter", for the same reason as the
+    other filters: dropping it would silently widen the selection.
+    """
+    if value is None:
+        return []
+    _require_text(value, "recipient_contains")
+    _reject_control_chars(value, "recipient_contains")
+    return ["OR", "TO", value, "CC", value]
 
 
 def _is_excluded(sender: str, terms: tuple[str, ...]) -> bool:

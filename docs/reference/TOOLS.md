@@ -343,6 +343,7 @@ Counts cover at most `scan_limit` of the most recent matching messages. `window_
 | `scan_limit` | integer | No | 500 | Most messages counted, at most 20,000. |
 | `sender_contains` | string | No | None | Only messages whose sender contains this. Use a full address on iCloud; its search can miss domain fragments. |
 | `subject_contains` | string | No | None | Only messages whose subject contains this. |
+| `recipient_contains` | string | No | None | Only messages with this text in To or Cc. Reads over IMAP only (the ordinary search path has no recipient filter, and dropping it silently would over-count). Use a full address on iCloud. |
 
 **Returns:**
 
@@ -385,7 +386,7 @@ On the IMAP-only path `total` is the full match count (not just what was read), 
 }
 ```
 
-`groups` are most frequent first (newest first for `by="day"`). `other_groups` and `other_count` are what did not fit in `top_senders_limit`. Day keys are this machine's local day, which can differ by one from the day the server's date filters use for a message near midnight. With `received_within_hours` and `window_fully_covered: false`, `total` is an upper bound, because messages that were not read could not be checked against the hour.
+`groups` are most frequent first (newest first for `by="day"`). `other_groups` and `other_count` are what did not fit in `top_senders_limit`. Day keys are the server's days, the same ones `date_from` / `date_to` filter on, so a count for a date range never shows a day outside it. With `received_within_hours` and `window_fully_covered: false`, `total` is an upper bound, because messages that were not read could not be checked against the hour.
 
 **Examples:**
 
@@ -579,13 +580,14 @@ Use this pair for large moves (hundreds or thousands of messages). The server ru
 - `source_mailbox` (string, required): Mailbox to move messages out of
 - `destination_mailbox` (string, required): Mailbox to move them into. Must exist and differ from the source
 - `sender_contains` (string, optional): Only messages whose sender contains this text
+- `recipient_contains` (string, optional): Only messages with this text in To or Cc, for mail where someone is a recipient rather than the sender. Use a full address on iCloud.
 - `sender_not_contains` (list of strings, optional): Exclude messages whose sender (display name or address, any case) contains any of these. The preview applies this itself from the senders it reads back, and reports `excluded_by_sender`; it is not sent to the server, because iCloud times out on a negated sender search. The 5,000 ceiling is counted before exclusions
 - `subject_contains` (string, optional): Only messages whose subject contains this text
 - `date_from` / `date_to` (string, optional): Inclusive bounds, `YYYY-MM-DD`
 - `read_status` (boolean, optional): Only read (`true`) or unread (`false`)
 - `is_flagged` (boolean, optional): Only flagged (`true`) or unflagged (`false`)
 
-At least one of `sender_contains`, `subject_contains`, `date_from`, `date_to`, `read_status` or `is_flagged` is required. A blank string or blank list entry is an error, not "no filter", so a selector is never silently widened. Exclusions alone are not enough. A broad but valid filter (a date alone, for example) is still allowed: read `matched` and `senders` before committing.
+At least one of `sender_contains`, `recipient_contains`, `subject_contains`, `date_from`, `date_to`, `read_status` or `is_flagged` is required. A blank string or blank list entry is an error, not "no filter", so a selector is never silently widened. Exclusions alone are not enough. A broad but valid filter (a date alone, for example) is still allowed: read `matched` and `senders` before committing.
 
 **Returns:**
 ```json
@@ -619,7 +621,7 @@ At least one of `sender_contains`, `subject_contains`, `date_from`, `date_to`, `
   ]
   ```
 
-  The ranges together cover exactly the range you asked for: the first and last keep your own `date_from` / `date_to` (`null` where you gave none) and the ones between are consecutive days, so no message falls between them. `approx_matched` is an estimate (the server's day boundary can differ from this machine's by a time zone, and exclusions are not applied yet); the preview of each range gives the exact count, and a range that is still too large returns ranges of its own. A range marked `over_limit` holds a single day above the limit, named in its `day` field; dates cannot split it, so it needs another filter. `windows_unavailable: true` appears instead when the ranges could not be worked out (more than 60,000 matches, the dates could not be read within about 15 seconds, the server refused or the connection dropped, or too few messages reported a date); then you narrow the filters yourself. Each range is still committed with its own `max_count`.
+  The ranges together cover exactly the range you asked for: the first and last keep your own `date_from` / `date_to` (`null` where you gave none) and the ones between are consecutive days, so no message falls between them. The ranges use the server's days, the same ones the date filters compare, so the preview of a range reports dates inside it. `approx_matched` is still an estimate (exclusions are not applied yet); the preview of each range gives the exact count, and a range that is still too large returns ranges of its own. A range marked `over_limit` holds a single day above the limit, named in its `day` field; dates cannot split it, so it needs another filter. `windows_unavailable: true` appears instead when the ranges could not be worked out (more than 60,000 matches, the dates could not be read within about 15 seconds, the server refused or the connection dropped, or too few messages reported a date); then you narrow the filters yourself. Each range is still committed with its own `max_count`.
 
 **Limits:** IMAP only, with no AppleScript fallback. Uses `MOVE` where the server advertises it and otherwise the `UIDPLUS` sequence (copy, flag deleted, expunge only those UIDs); iCloud is in the second group. Refused for Gmail accounts (folders are labels) and for servers with neither.
 
@@ -726,6 +728,7 @@ Use this with `commit_attachment_export` to save the attachments of hundreds or 
 - `mailbox` (string, required): Mailbox holding the messages.
 - `save_directory` (string, required): Existing directory to export into. `~` is expanded. Subfolders are created beneath it; nothing is ever written outside it.
 - `sender_contains` (string, optional): Only messages from senders containing this. Use a full address on iCloud; its search can miss domain fragments.
+- `recipient_contains` (string, optional): Only messages with this text in To or Cc, for mail where someone is a recipient rather than the sender. Use a full address on iCloud.
 - `subject_contains` (string, optional): Only messages whose subject contains this.
 - `date_from`, `date_to` (string, optional): Inclusive bounds on the received date, `YYYY-MM-DD`.
 - `attachment_name_contains` (string, optional): Only attachments whose own name contains this, any case (for example `.pdf`).
@@ -736,7 +739,7 @@ Use this with `commit_attachment_export` to save the attachments of hundreds or 
 - `if_exists` (string, optional, default `skip`): What to do when a **different** file is already at the target name: `skip` (not written, counted as a name collision), `suffix` (saved as `name (2).ext`), or `overwrite`. A file with identical content is never written twice, whichever is chosen.
 - `manifest_only` (boolean, optional, default `false`): List the matching messages instead of saving attachments. The commit writes one manifest row per message with status `listed` (Message-ID, subject, received date, sender, To, Cc), from the headers the preview already read. No message is downloaded, so thousands of messages take one or two commit calls. Use it for an inventory, for example to compare Message-IDs between two accounts. The naming options and `if_exists` do not apply, and the preview leaves out the file-related fields.
 
-At least one of `sender_contains`, `subject_contains`, `date_from` or `date_to` is required. A blank value is an error, never "no filter".
+At least one of `sender_contains`, `recipient_contains`, `subject_contains`, `date_from` or `date_to` is required. A blank value is an error, never "no filter".
 
 **Template tokens:**
 
@@ -823,7 +826,7 @@ preview_attachment_export(
 **Other notes.**
 
 - `filename_template` is a file name, not a path: `/` and `\` in it are an error. Folders go in `subfolder_template`.
-- `{received}` and `{sent}` are in this machine's local time.
+- Two clocks, on purpose. `{received}` and `{sent}` in file names are this machine's local time, because names are for the person reading them. `oldest_date` / `newest_date` in the preview and `date_received` in the manifest are the server's time, the one `date_from` / `date_to` filter on; the manifest value carries its zone offset (for example `2025-07-06T23:10:00+00:00`).
 - `manifest_unreadable: true` means a file named `export_manifest.csv` is there but is not one this tool wrote (or cannot be read); nothing is treated as already exported, and the commit will refuse until it is moved aside.
 - `windows_unavailable: true` can accompany `over_limit` when the date ranges could not be worked out.
 
@@ -874,7 +877,7 @@ Downloads the previewed messages a slice at a time and writes their attachments 
 - `no_matching_attachment`, `pattern_no_match`, `too_large`, `missing` (gone since the preview), `errors`: messages or attachments that produced no file. Each has a manifest row. `errors` covers anything that could not be exported: a file that could not be written, a message that could not be parsed or came back with an empty body, a name the export keeps for itself, or more than 200 attachments on one message (the first 200 are exported).
 - `server_slow: true` with `retry_after_seconds` after a timeout: wait before calling again.
 
-**The manifest.** `export_manifest.csv` in `save_directory`, one row per attachment (or one per message that produced no file): `exported_at, account, mailbox, uidvalidity, uid, message_id, subject, date_received, sender, to, cc, attachment_index, attachment_name, saved_path, size, sha256, status, note, export_key`. `saved_path` is relative to `save_directory`. A manifest written before the `to` and `cc` columns were added (2026-11-27) is refused as "not a manifest this tool wrote": move it aside or use a new folder. `export_key` is a short fingerprint of the naming and filter settings the row was made with. To check an export, compare the rows whose status is `saved`, `renamed`, `overwritten` or `identical_existing` against the files (size and sha256). A cell that begins with `=`, `+`, `-`, `@`, tab or carriage return is written with a leading `'`, so a subject cannot run as a formula when the file is opened in a spreadsheet.
+**The manifest.** `export_manifest.csv` in `save_directory`, one row per attachment (or one per message that produced no file): `exported_at, account, mailbox, uidvalidity, uid, message_id, subject, date_received, sender, to, cc, attachment_index, attachment_name, saved_path, size, sha256, status, note, export_key`. `saved_path` is relative to `save_directory`. A manifest written before the `to` and `cc` columns were added (2026-11-27) is refused as "not a manifest this tool wrote": move it aside or use a new folder. `date_received` is the server's time with its zone offset; rows written before that (no offset) are not recognised by a resume, so those messages are downloaded once more and recorded `identical_existing`. `export_key` is a short fingerprint of the naming and filter settings the row was made with. To check an export, compare the rows whose status is `saved`, `renamed`, `overwritten` or `identical_existing` against the files (size and sha256). A cell that begins with `=`, `+`, `-`, `@`, tab or carriage return is written with a leading `'`, so a subject cannot run as a formula when the file is opened in a spreadsheet.
 
 **Resuming.** A server restart drops pending previews (they are held in memory). Preview again with the same arguments: with `if_exists="skip"` the preview leaves out messages an earlier run finished, so only what is left is downloaded. The files are the authority; the manifest only says which message made which file. A message is left out only when, in its most recent manifest rows made with the **same naming and filter settings**:
 

@@ -95,6 +95,7 @@ class StrictClient:
         self.hide_size_once = False  # the first size read reports nothing
         self.empty_body: set[int] = set()  # UIDs answered with no body
         self.hide_structure = False  # the server sends no BODYSTRUCTURE
+        self.normalise_times = True  # imapclient's default
 
     def select_folder(self, name: str, readonly: bool = False) -> dict[bytes, Any]:
         self.selected.append((name, readonly))
@@ -134,7 +135,13 @@ class StrictClient:
                     if row.get("has_attachments", True) else _LEAF_TEXT
                 )
             if "INTERNALDATE" in parts:
-                data[b"INTERNALDATE"] = row["received"]
+                # As imapclient does: local, zone-less times by default, the
+                # server's own (zone-aware) ones when asked not to convert.
+                data[b"INTERNALDATE"] = (
+                    row["received_raw"]
+                    if not self.normalise_times and "received_raw" in row
+                    else row["received"]
+                )
             if "RFC822.SIZE" in parts and not self.hide_size_once:
                 data[b"RFC822.SIZE"] = len(row["raw"])
             if "BODY.PEEK[]" in parts:

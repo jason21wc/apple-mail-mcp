@@ -10,10 +10,15 @@ boundaries are consecutive days, and the first and last range keep the
 caller's own bounds (open if the caller left them open), so no message can
 fall between two ranges or off either end.
 
-The counts are estimates. Days are bucketed from the local-time value
-imapclient returns, while the server compares its own stored date, so a
-message near midnight may be counted under a neighbouring day. A range that
-turns out too large when it is previewed is simply split again.
+Days are the server's days: times are read as the server sent them
+(``server_times``), not converted to this machine's local time, because the
+server's date filters compare the date as the server holds it. A range and
+the preview of that range therefore agree on which day a message is in.
+
+The counts are still estimates: a tool may leave some matches out afterwards
+(sender exclusions, for one), and a server could hold a date in a zone other
+than the one it reports. A range that turns out too large when it is
+previewed is simply split again.
 """
 
 from __future__ import annotations
@@ -66,6 +71,39 @@ def _read_timeout(client: Any, seconds: float) -> Iterator[None]:
             sock.settimeout(previous)
 
 
+@contextlib.contextmanager
+def server_times(client: Any) -> Iterator[None]:
+    """Have the client hand back times as the server sent them.
+
+    imapclient converts every time to this machine's local time by default.
+    The server's date filters (SINCE, BEFORE) compare the date as the server
+    holds it, so a message near midnight falls on different days in the two
+    views. Inside this block times keep the server's own zone, which is the
+    only view that agrees with the filters. The setting is put back after,
+    because the connection may be reused.
+    """
+    previous = getattr(client, "normalise_times", True)
+    client.normalise_times = False
+    try:
+        yield
+    finally:
+        client.normalise_times = previous
+
+
+def server_day(value: Any) -> date | None:
+    """The calendar day a server time falls on, as the date filters see it."""
+    return value.date() if isinstance(value, datetime) else None
+
+
+def local_naive(value: Any) -> datetime | None:
+    """A server time as this machine's local clock time, without a zone."""
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value
+    return value.astimezone().replace(tzinfo=None)
+
+
 def read_day_counts(
     client: Any,
     uids: list[int],
@@ -94,7 +132,7 @@ def read_day_counts(
             return None
         chunk = uids[start:start + INTERNALDATE_CHUNK]
         try:
-            with _read_timeout(client, left):
+            with _read_timeout(client, left), server_times(client):
                 fetched = client.fetch(chunk, ["INTERNALDATE"])
         except IMAPClientAbortError:
             raise
@@ -103,9 +141,9 @@ def read_day_counts(
             logger.warning("server refused the received-date read: %s", exc)
             return None
         for data in fetched.values():
-            received = data.get(b"INTERNALDATE")
-            if isinstance(received, datetime):
-                counts[received.date()] += 1
+            day = server_day(data.get(b"INTERNALDATE"))
+            if day is not None:
+                counts[day] += 1
     return counts
 
 

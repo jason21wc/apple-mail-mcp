@@ -878,6 +878,19 @@ def _check_directory(save_directory: Path) -> Path:
     return save_directory.resolve()
 
 
+@contextlib.contextmanager
+def _reading(connector: _Connector) -> Iterator[Any]:
+    """A session for this module: short read timeout, times as the server
+    sent them. An error inside leaves the session as an error, so a broken
+    connection is dropped rather than reused."""
+    with (
+        connector._session() as client,
+        _socket_timeout(client),
+        date_windows.server_times(client),
+    ):
+        yield client
+
+
 def _envelope_fields(data: dict[bytes, Any]) -> dict[str, Any]:
     envelope = data.get(b"ENVELOPE")
     received = data.get(b"INTERNALDATE")
@@ -888,8 +901,14 @@ def _envelope_fields(data: dict[bytes, Any]) -> dict[str, Any]:
         "sender": _text(extract_address(sender) or sender),
         "to": _text(_format_address_list(getattr(envelope, "to", None))),
         "cc": _text(_format_address_list(getattr(envelope, "cc", None))),
-        "received": received if isinstance(received, datetime) else None,
-        "sent": sent if isinstance(sent, datetime) else None,
+        # Two views of the received time. ``received_at`` is as the server
+        # sent it (with its zone, when read inside ``server_times``): it is
+        # what the date filters compare, so reported dates and the manifest
+        # use it. ``received`` is this machine's local clock time, for file
+        # names, which are for the person reading them.
+        "received_at": received if isinstance(received, datetime) else None,
+        "received": date_windows.local_naive(received),
+        "sent": date_windows.local_naive(sent),
         "message_id": _text(
             _strip_brackets(_decode(getattr(envelope, "message_id", None)))
         ),
@@ -986,7 +1005,7 @@ def _read_matches(
     """Search, and read each match's envelope, received date and size."""
     charset = _search_charset(criteria)
     started = clock()
-    with connector._session() as client, _socket_timeout(client):
+    with _reading(connector) as client:
         selected = client.select_folder(mailbox, readonly=True)
         uidvalidity = _uidvalidity(selected)
         if uidvalidity is None:
@@ -1109,7 +1128,12 @@ def _preview(
     result, uids, read, sizes = found.result, found.uids, found.read, found.sizes
     if found.final:
         return result
-    dates = [f["received"].date() for f in read.values() if f["received"]]
+    # The server's day, the same one the date filters use, so a preview of
+    # a suggested range reports dates inside that range.
+    dates = [
+        day for f in read.values()
+        if (day := date_windows.server_day(f.get("received_at"))) is not None
+    ]
     ranked = rank_senders(
         [{"sender": f["sender"]} for f in read.values()], "address", max(len(read), 1)
     )
@@ -1444,13 +1468,16 @@ def _export_one(
 
 
 def _message_columns(fields: dict[str, Any]) -> dict[str, Any]:
+    when = fields.get("received_at") or fields.get("received")
     return {
         "message_id": fields["message_id"],
         "subject": fields["subject"],
         "sender": fields["sender"],
         "to": fields.get("to", ""),
         "cc": fields.get("cc", ""),
-        "date_received": fields["received"].isoformat() if fields["received"] else "",
+        # With its zone offset when the server gave one, so the value means
+        # the same moment on any machine.
+        "date_received": when.isoformat() if when else "",
     }
 
 
@@ -1693,7 +1720,7 @@ def _run(
     started = clock()
     in_flight: list[int] = []
     try:
-        with connector._session() as client, _socket_timeout(client):
+        with _reading(connector) as client:
             selected = client.select_folder(entry.mailbox, readonly=True)
             if _uidvalidity(selected) != entry.uidvalidity:
                 store.discard(preview_id)
@@ -1804,7 +1831,7 @@ def _run_listing(
 
 def _read_envelopes(connector: _Connector, entry: ExportEntry, uids: list[int]) -> None:
     """Read headers of messages the preview did not get. Never a body."""
-    with connector._session() as client, _socket_timeout(client):
+    with _reading(connector) as client:
         selected = client.select_folder(entry.mailbox, readonly=True)
         if _uidvalidity(selected) != entry.uidvalidity:
             raise SelectionStaleError(
