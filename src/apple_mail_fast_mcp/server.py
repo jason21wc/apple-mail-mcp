@@ -20,7 +20,13 @@ from fastmcp import Context, FastMCP
 from fastmcp.server.elicitation import AcceptedElicitation
 from pydantic import BeforeValidator
 
-from . import attachment_exports, build_info, query_moves, search_summary
+from . import (
+    attachment_exports,
+    build_info,
+    label_lists,
+    query_moves,
+    search_summary,
+)
 from .drafts import DraftStateStore, SeedRecord
 from .exceptions import (
     MailAccountNotFoundError,
@@ -51,7 +57,7 @@ from .exceptions import (
     MailUnsupportedGmailSystemLabelError,
     MailUnsupportedRuleActionError,
 )
-from .imap_connector import ImapConnectionPool
+from .imap_connector import ImapConnectionPool, ImapConnector
 from .mail_connector import AppleMailConnector
 from .security import (
     SEND_OPERATIONS,
@@ -1959,6 +1965,8 @@ def _query_move_error(
     result: dict[str, Any] = {
         "success": False, "error": str(exc), "error_type": error_type,
     }
+    if isinstance(exc, MailKeychainEntryNotFoundError):
+        account = getattr(exc, "mail_account", None) or account
     if account and isinstance(exc, MailKeychainEntryNotFoundError):
         command = _imap_setup_command(account)
         if command:
@@ -2258,8 +2266,22 @@ class _LazyExportConnector:
 
     def _resolved(self) -> Any:
         if self._real is None:
-            self._real = _export_connector(self._account)
+            try:
+                self._real = _export_connector(self._account)
+            except MailKeychainEntryNotFoundError as exc:
+                # A tool that reads two accounts must say which one has no
+                # password, or the setup command would name the wrong one.
+                exc.mail_account = self._account  # type: ignore[attr-defined]
+                raise
         return self._real
+
+    @staticmethod
+    def _has_capability(client: Any, name: bytes) -> bool:
+        return ImapConnector._has_capability(client, name)
+
+    @staticmethod
+    def _find_all_mail_folder(client: Any) -> str | None:
+        return ImapConnector._find_all_mail_folder(client)
 
     def _session(self) -> Any:
         return self._resolved()._session()
@@ -2572,6 +2594,226 @@ async def commit_attachment_export(preview_id: str, max_count: int) -> dict[str,
         return {"success": True, **result}
     except Exception as e:
         return _export_error(operation, e)
+
+
+# ---------------------------------------------------------------------------
+# Add a Gmail label to a listed set of messages (fork-local)
+# ---------------------------------------------------------------------------
+
+_label_store = label_lists.LabelStore()
+
+
+def _label_receipts_path() -> Path:
+    return _query_move_home() / "label_receipts.jsonl"
+
+
+@_tool(
+    {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True, "idempotentHint": True}
+)
+async def preview_add_label(
+    account: str,
+    source_mailbox: str,
+    label: str,
+    list_file: str,
+) -> dict[str, Any]:
+    """Check a list of Gmail messages that each have a copy in another
+    account, before adding a label to them. Changes nothing.
+
+    Use with ``commit_add_label`` to mark Gmail messages that are duplicated
+    elsewhere, so the user can review and delete them in Gmail. The pair only
+    ever ADDS one label: nothing is moved, unlabelled, flagged or deleted.
+    Gmail accounts only.
+
+    The list is a CSV file on this Mac, written by a script from two
+    ``preview_attachment_export`` inventories (``manifest_only=true``). It
+    needs these columns (others are ignored), one row per Gmail message:
+
+    - ``uidvalidity``, ``uid``, ``message_id``: the Gmail message, exactly
+      as in the inventory of ``source_mailbox``;
+    - ``copy_account``, ``copy_mailbox``, ``copy_uidvalidity``, ``copy_uid``:
+      one copy of it in the other account, from that account's inventory.
+
+    The file is only a claim. Every row is checked live on both servers, and
+    a row is kept only when all of this holds:
+
+    - the Gmail message at that uid has that Message-ID;
+    - the copy is still there, in a different account, and not in a trash,
+      junk or "to delete" mailbox;
+    - the two are the same message: Message-ID, sender, subject and Date
+      header agree, the body has the same parts of the same sizes, and the
+      copy is not materially smaller;
+    - every message in the Gmail thread is also a row of this list that
+      passed those checks in this run. Gmail deletes by conversation, so a
+      thread holding, say, a reply the user sent (which has no copy) is left
+      out whole. A list must therefore hold every message of a thread, and
+      a long list must be split thread by thread. Carrying the label
+      already does not make a message qualify.
+
+    Read ``left_out`` before committing: a large count under one reason
+    usually means the list was built wrongly, not that the mail differs.
+
+    Args:
+        account: The Gmail account (Mail.app account name or UUID).
+        source_mailbox: The Gmail label the listed messages are under.
+        label: The label to add. It must already exist in Gmail and be an
+            ordinary label of the user's own: system labels, Inbox and
+            anything trash-like are refused.
+        list_file: Full path of the CSV file (at most 2,000 rows; split a
+            longer list into several files).
+
+    Returns:
+        ``rows`` (read from the file); ``to_label`` (checked and waiting);
+        ``already_labelled``; ``labelled_but_copy_missing`` (already
+        labelled, but the copy no longer checks out) and
+        ``labelled_but_thread_has_other_messages`` (already labelled, but
+        its thread now holds a message that is not a checked row): tell the
+        user about either before they delete anything; ``left_out`` (counts
+        by reason: ``stale``, ``copy_missing``, ``copy_in_trash``,
+        ``copy_same_account``, ``sender_differs``, ``subject_differs``,
+        ``date_differs``, ``size_smaller``, ``size_unknown``,
+        ``body_differs``, ``body_unknown``, ``thread_has_other_messages``);
+        ``samples`` (up to three uid/Message-ID pairs per reason);
+        ``rows_not_reached`` (time ran out before these were checked: run
+        the preview again after committing, or split the file; they are
+        NOT known to lack a copy); ``threads_checked``;
+        ``size_difference`` (how the two servers' sizes compared);
+        ``preview_id`` (null when nothing is waiting); ``expires_in_seconds``.
+
+    Before the user deletes labelled mail, run this preview again on the
+    same file: ``labelled_but_copy_missing`` and
+    ``labelled_but_thread_has_other_messages`` must both be 0.
+    """
+    operation = "preview_add_label"
+    try:
+        safety_err = check_test_mode_safety("preview_add_label", account=account)
+        if safety_err:
+            return safety_err
+        rate_err = check_rate_limit(
+            operation, {"account": account, "mailbox": source_mailbox}
+        )
+        if rate_err:
+            return rate_err
+
+        try:
+            list_path = Path(list_file).expanduser()
+        except RuntimeError:
+            raise ValueError("list_file must be a full path") from None
+        # In the worker thread: a slow or stalled volume must not hold up
+        # every other call.
+        rows = await asyncio.to_thread(label_lists.read_list, list_path)
+        for copy_account in sorted({row.copy_account for row in rows}):
+            # The copies are read too: keep test mode to its own account.
+            safety_err = check_test_mode_safety(
+                "preview_add_label", account=copy_account
+            )
+            if safety_err:
+                return safety_err
+        result = await asyncio.to_thread(
+            label_lists.preview,
+            _LazyExportConnector(account),
+            _LazyExportConnector,
+            _label_store,
+            account=account,
+            source_mailbox=source_mailbox,
+            label=label,
+            rows=rows,
+        )
+        operation_logger.log_operation(
+            operation,
+            {
+                "account": account,
+                "mailbox": source_mailbox,
+                "label": label,
+                "rows": result["rows"],
+                "to_label": result["to_label"],
+            },
+            "success",
+        )
+        return _mark_untrusted(
+            {"success": True, **result}, has_content=bool(result.get("samples"))
+        )
+    except Exception as e:
+        return _query_move_error(operation, e, account)
+
+
+@_tool(
+    {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": True, "idempotentHint": True},
+    mutating=True,
+)
+async def commit_add_label(preview_id: str, max_count: int) -> dict[str, Any]:
+    """Add the label to the messages a ``preview_add_label`` result is holding.
+
+    Adds one Gmail label to each held message and does nothing else: the
+    messages stay under the label they were in, and nothing is moved,
+    flagged or deleted. Each call works for about 20 seconds and then
+    returns; **call again with the same ``preview_id`` until ``outcome`` is
+    ``"complete"``**. Adding a label twice is harmless, so a call that
+    failed can simply be repeated.
+
+    To undo, remove or delete the label in Gmail: that takes it off every
+    message and loses nothing.
+
+    Args:
+        preview_id: The id returned by ``preview_add_label``.
+        max_count: The most messages you expect this to label, from what
+            the user approved. If the preview holds more, nothing is done.
+            There is no confirmation prompt: this is the bound.
+
+    Nothing is re-checked at commit, so a preview is good for 15 minutes,
+    renewed by each call, and never for more than an hour after it was made.
+
+    Returns:
+        Counts only: ``outcome`` ("more", "complete" or "failed");
+        ``total``; ``labelled`` (as read back from the server after the
+        label was added, not merely asked for); ``missing`` (gone from the
+        mailbox since the preview); ``not_labelled`` (the server did not
+        show the label afterwards); ``remaining``. On "failed", ``error``
+        says why; ``server_slow`` with ``retry_after_seconds`` after a
+        timeout.
+    """
+    operation = "commit_add_label"
+    try:
+        entry = _label_store.get(preview_id)
+        safety_err = check_test_mode_safety("commit_add_label", account=entry.account)
+        if safety_err:
+            return safety_err
+        rate_err = check_rate_limit(
+            operation, {"account": entry.account, "mailbox": entry.source_mailbox}
+        )
+        if rate_err:
+            return rate_err
+
+        result = await asyncio.to_thread(
+            label_lists.commit,
+            _LazyExportConnector(entry.account),
+            _label_store,
+            preview_id=preview_id,
+            max_count=max_count,
+            receipts_path=_label_receipts_path(),
+        )
+        # The labels are already on. A logging failure must not replace that
+        # result with an error the caller would read as "nothing happened".
+        try:
+            operation_logger.log_operation(
+                operation,
+                {
+                    "account": entry.account,
+                    "mailbox": entry.source_mailbox,
+                    "label": entry.label,
+                    "labelled": result["labelled"],
+                    "remaining": result["remaining"],
+                    "outcome": result["outcome"],
+                },
+                "success" if result["outcome"] != "failed" else "failure",
+            )
+        except Exception as log_exc:  # noqa: BLE001
+            logger.error("commit_add_label audit log failed: %s", log_exc)
+            result["audit_log_error"] = str(log_exc)
+        if result["outcome"] == "failed":
+            return {"success": False, "error_type": "imap_error", **result}
+        return {"success": True, **result}
+    except Exception as e:
+        return _query_move_error(operation, e)
 
 
 @_tool(

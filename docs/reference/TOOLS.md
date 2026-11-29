@@ -19,9 +19,9 @@ Every tool ships with the per-tool annotations the MCP 2025-03 spec defines so h
 
 **Classification:**
 
-- **Read-only:** `list_accounts`, `list_mailboxes`, `list_rules`, `list_templates`, `search_messages`, `get_messages`, `get_thread`, `get_statistics`, `preview_move_by_query`, `preview_attachment_export`, `get_attachment_content`, `get_template`, `render_template`. All have `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`.
+- **Read-only:** `list_accounts`, `list_mailboxes`, `list_rules`, `list_templates`, `search_messages`, `get_messages`, `get_thread`, `get_statistics`, `preview_move_by_query`, `preview_attachment_export`, `preview_add_label`, `get_attachment_content`, `get_template`, `render_template`. All have `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`.
 - **Mutating destructive:** `update_message`, `update_mailbox`, `update_rule`, `update_draft`, `delete_draft`, `delete_mailbox`, `delete_messages`, `delete_rule`, `delete_template`, `save_attachments`, `save_template`, `commit_move_by_query`, `commit_attachment_export`. All have `destructiveHint=true`, and `idempotentHint=true` except `commit_move_by_query` and `commit_attachment_export` (each call works through the next slice of a preview). `save_attachments`, `save_template` and `commit_attachment_export` are here because an overwrite option can replace files the caller did not create — the annotation describes capability, not the default path, which refuses to clobber. `commit_attachment_export` writes files only; it never changes mail.
-- **Mutating additive:** `create_mailbox`, `create_draft`, `create_rule`. All have `destructiveHint=false`. Idempotent except `create_draft` and `create_rule` (each call may create a new entity).
+- **Mutating additive:** `create_mailbox`, `create_draft`, `create_rule`, `commit_add_label`. All have `destructiveHint=false`. Idempotent except `create_draft` and `create_rule` (each call may create a new entity). `commit_add_label` only adds a Gmail label, and adding it again changes nothing.
 
 Counts are deliberately omitted — they are derivable and go stale. `make eval-descriptions` regenerates the authoritative list.
 
@@ -920,6 +920,142 @@ So a message with a failed attachment is tried again, deleting a file exports it
 - `validation_error`: `save_directory` no longer exists or cannot be written to
 - `directory_error`: the manifest in `save_directory` cannot be used (for example another file has its name, or it predates the `to` and `cc` columns), or the export's lock could not be created
 - `imap_required`, `account_not_found`, `not_found`: as for the preview
+- `imap_error`: IMAP failed part-way (`outcome: "failed"`, with the counts so far)
+
+---
+
+### preview_add_label
+
+Check a list of Gmail messages that each have a copy in another account, before adding a label to them. Changes nothing. Fork-local, Gmail accounts only.
+
+Use it with `commit_add_label` to mark Gmail messages that are duplicated elsewhere, so the user can review and delete them in Gmail. The pair only ever **adds one label**: nothing is moved, unlabelled, flagged or deleted by either tool.
+
+**Parameters:**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `account` | string | Yes | - | The Gmail account (Mail.app account name or UUID) |
+| `source_mailbox` | string | Yes | - | The Gmail label the listed messages are under |
+| `label` | string | Yes | - | The label to add. It must already exist in Gmail |
+| `list_file` | string | Yes | - | Full path of a CSV file on this Mac, at most 2,000 rows |
+
+**The list file.** A script writes it from two manifest-only inventories (see `preview_attachment_export`), one row per Gmail message. It needs these columns; others are ignored:
+
+- `uidvalidity`, `uid`, `message_id`: the Gmail message, exactly as in the inventory of `source_mailbox`
+- `copy_account`, `copy_mailbox`, `copy_uidvalidity`, `copy_uid`: one copy of it in the other account, from that account's inventory
+
+It must be a regular `.csv` file given by its full path, not a link and not reached through one, in UTF-8, under 5 MB. It is read once, at the preview. Errors name the line and column at fault and never quote what the file holds. A Gmail message listed twice is read once.
+
+**The file is only a claim.** Every row is checked live on both servers, and a row is kept only when all of this holds:
+
+1. The Gmail mailbox's UIDVALIDITY is the row's, and the message at that UID has the row's Message-ID.
+2. The copy's mailbox is one the server lists under exactly that name (a near match in spelling or letter case is not accepted), it has the row's UIDVALIDITY, and a message is still at that UID and is not marked deleted.
+3. The two are the same message:
+   - Message-ID, sender address, subject and `Date:` header agree (a message with no readable `Date:` does not pass);
+   - the body is made of the same parts with the same sizes on both servers (read from each server's BODYSTRUCTURE, with no download). This is what shows a copy that lost an attachment or was cut short, because the other checks all come from the headers;
+   - the copy is not materially smaller overall: it may be smaller by 4 KB or 10%, whichever is more, but never by more than half, since each server adds its own headers. A larger copy passes.
+4. The copy is in a different account (compared by server and login, not by name) and not in a trash, junk or "to delete" mailbox, judged on every part of the mailbox path (split on `/` and on the server's own separator) and on the server's own trash and junk flags.
+5. **Whole threads only.** Every message in the Gmail thread, looked up across All Mail, is itself a row of this list that passed checks 1 to 4 in this run. Gmail deletes by conversation, so a thread holding a reply the user sent (which has no copy) is left out whole. Two consequences:
+   - **A list must hold every message of a thread** for that thread to be labelled, so when a long list is split into files, keep each thread in one file.
+   - Already carrying the label does not make a message qualify. The label says what was true when it was added, and it can be put on by hand.
+   - Messages in Gmail's Spam or Trash are not in All Mail and are not counted as thread members.
+
+**Returns:**
+
+```json
+{
+  "success": true,
+  "rows": 812,
+  "to_label": 640,
+  "already_labelled": 0,
+  "labelled_but_copy_missing": 0,
+  "labelled_but_thread_has_other_messages": 0,
+  "left_out": {
+    "stale": 0, "body_differs": 0, "body_unknown": 0, "copy_in_trash": 3,
+    "copy_missing": 5, "copy_same_account": 0, "date_differs": 0,
+    "sender_differs": 0, "size_smaller": 2, "size_unknown": 0,
+    "subject_differs": 0, "thread_has_other_messages": 162
+  },
+  "samples": {"copy_missing": [{"uid": 4411, "message_id": "abc@example.org"}]},
+  "rows_not_reached": 0,
+  "threads_checked": 388,
+  "size_difference": {"pairs": 804, "copy_smaller": 61, "largest_shortfall_bytes": 2210, "median_bytes": -412},
+  "label": "_Dup in iCloud",
+  "preview_id": "kT3...",
+  "expires_in_seconds": 900,
+  "commit_time_budget_seconds": 20
+}
+```
+
+- `left_out` counts rows by the first check they failed; `samples` gives up to three uid and Message-ID pairs per reason. A large count under one reason usually means the list was built wrongly, not that the mail differs. `stale` covers a Gmail message that is gone, is another message, or belongs to a rebuilt mailbox.
+- `rows_not_reached`: time ran out (about 20 seconds) before these were checked, or they share a thread with such a row. They are **not** known to lack a copy. Commit what is held and preview the same file again (the labelled rows then count as `already_labelled`, and still count as checked members of their threads), or split the file thread by thread.
+- `already_labelled` rows are still checked, copy and thread both. `labelled_but_copy_missing` counts labelled messages whose copy no longer checks out; `labelled_but_thread_has_other_messages` counts labelled messages whose thread now holds a message that is not a checked row (a reply that arrived after labelling, for one). Tell the user about either before they delete anything.
+- `size_difference` shows how the two servers' sizes compared across the checked pairs (Gmail size minus copy size).
+- `preview_id` is `null` when nothing is waiting to be labelled.
+- A response with `samples` carries the untrusted-content marker (Message-IDs are mail content).
+
+**Before the user deletes labelled mail,** run the preview again on the same file: `labelled_but_copy_missing` and `labelled_but_thread_has_other_messages` must both be 0. The label is true only as of the last check, so the Gmail copies should be deleted before any clean-up of duplicates in the other account, or this check repeated afterwards.
+
+**What the checks cannot prove.** They compare headers, body-part sizes and overall size, not the message text itself. Someone who knew a message's headers and part sizes could in principle plant a look-alike in the other account. Reading every body to rule that out would mean downloading the whole set, which this tool does not do.
+
+**No confirmation prompt.** `commit_add_label` does not ask the user through the client; `max_count` is its bound, and it only ever adds an ordinary label that already exists.
+
+**Refused labels:** an empty name, anything beginning with a backslash, `INBOX`, `[Gmail]/...`, `[Google Mail]/...`, any trash, junk, spam or bin name, a name containing `*` or `%` or an invisible formatting character, one of Gmail's own flagged folders, and `source_mailbox` itself. The tool does not create labels: a label that does not exist is `not_found`, so a typing mistake cannot split the job across two labels.
+
+**Error Types:**
+
+- `validation_error`: the list file (path, type, size, columns, a bad cell, too many rows, no rows), or a refused label
+- `not_found`: the label does not exist in the account
+- `unsupported_account`: not a Gmail account, or Gmail does not show its All Mail folder over IMAP (needed for the thread check)
+- `imap_required`: IMAP is not set up for one of the accounts; `setup_command` names the account that lacks a password
+- `account_not_found`: an account named in the call or in the file does not exist
+- `imap_error`: a read failed, or the server's answer left out something that was asked for. Neither is ever counted as "no copy" or as "checked": the preview fails and holds nothing
+
+---
+
+### commit_add_label
+
+Add the label to the messages a `preview_add_label` result is holding. Fork-local, Gmail accounts only.
+
+Adds one Gmail label to each held message with Gmail's own `STORE +X-GM-LABELS`, and does nothing else: the messages stay under the label they were in. Each call works for about 20 seconds; call again with the same `preview_id` until `outcome` is `"complete"`. Adding a label twice is the same as adding it once, so a call that failed can simply be repeated.
+
+**Undo** is in Gmail: removing or deleting the label takes it off every message and loses nothing.
+
+**Parameters:**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `preview_id` | string | Yes | - | The id returned by `preview_add_label` |
+| `max_count` | integer | Yes | - | The most messages you expect this to label, from what the user approved. If the preview holds more, nothing is done |
+
+**Returns:**
+
+```json
+{
+  "success": true,
+  "outcome": "complete",
+  "total": 640,
+  "labelled": 640,
+  "missing": 0,
+  "not_labelled": 0,
+  "remaining": 0,
+  "label": "_Dup in iCloud"
+}
+```
+
+- `labelled` is read back from the server after the label was added; it is not merely what was asked for.
+- `missing`: gone from the mailbox since the preview. `not_labelled`: the server did not show the label afterwards; the call stops as `failed` and those messages stay in `remaining`.
+- `server_slow: true` with `retry_after_seconds` after a timeout.
+- Each call that labels anything appends one line to `~/.apple_mail_mcp/label_receipts.jsonl` with the Gmail UIDs and each copy's account, mailbox and UID. `receipt_error` appears if that line could not be written; the labels are on regardless.
+
+**Error Types:**
+
+- `preview_not_found`: unknown, used up, or expired; preview again. A preview lasts 15 minutes, renewed by each commit call, but never more than an hour from when it was made: nothing is re-checked at commit, so an old preview is not acted on
+- `max_count_exceeded`: the preview holds more than `max_count`; nothing was labelled
+- `selection_stale`: the mailbox was rebuilt, or the account now resolves to a different server or login; preview again
+- `not_found`: the label was deleted since the preview
+- `commit_in_progress`: another call is still working on this preview
+- `imap_required`, `unsupported_account`: as for the preview
 - `imap_error`: IMAP failed part-way (`outcome: "failed"`, with the counts so far)
 
 ---

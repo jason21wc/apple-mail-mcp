@@ -163,6 +163,37 @@ additive field the fork puts on an upstream tool's response; the version
 number alone cannot tell a caller whether a restart is needed, because it
 does not change between fork merges.
 
+`preview_add_label` and `commit_add_label` (`label_lists.py`, 2026-11-28).
+The job behind them: mail restored into a Gmail account, much of it already
+held in iCloud; the owner wanted the duplicated Gmail messages marked for his
+own review, with no tool removing anything. `update_message` could not do it
+(100 ids a call, a move rather than an added label, and its per-id lookups
+failed in the field), and the query move refuses Gmail by design. So this
+pair is deliberately narrow: Gmail only, one operation
+(`STORE +X-GM-LABELS`, which is idempotent, so there is no journal), and a
+label that must already exist and cannot be a system or trash label.
+
+- **The list is a file, and only a claim.** Thousands of ids do not fit in a
+  tool call, so a script writes a CSV from two manifest-only inventories. A
+  caller-named path is a risk for a server that also handles untrusted mail,
+  so the file must be a regular `.csv` reached through no link, is size- and
+  row-capped, is read once, and its errors never quote its content.
+- **Both sides are checked live.** Each row's Gmail message and its copy are
+  read from their servers and must be the same message, with the copy in
+  another account and not in a trash-like mailbox. A manifest goes stale, so
+  it is never the authority.
+- **Whole threads only.** A label that marks mail for deletion is acted on
+  in Gmail by conversation. A thread with any member that is not a verified
+  row (the owner's own replies, mainly) is left out, using `X-GM-THRID`
+  across All Mail.
+- **Unchecked is not "no".** A failed read fails the preview. Rows the time
+  ran out for are reported as not reached and can be previewed again.
+- **Not general on purpose.** A "copy listed messages" tool would create
+  real duplicates on any server that is not Gmail, the opposite of this job.
+
+It reuses the export's session and envelope helpers and the query move's
+store errors, and does not touch `mail_connector.py` (ADR-3).
+
 Why it is fork-local rather than proposed upstream first (ADR-2): it was
 needed now for a one-off backlog, and it builds on `query_moves.py`, which is
 itself not upstream yet. It is a candidate to propose together with that.

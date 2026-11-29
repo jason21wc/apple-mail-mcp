@@ -139,6 +139,10 @@ OPERATION_TIERS: dict[str, str] = {
     # Bulk attachment export (fork-local): one IMAP SEARCH / bounded fetch each.
     "preview_attachment_export": "expensive_ops",
     "commit_attachment_export": "expensive_ops",
+    # Add a Gmail label to a listed set (fork-local): bounded reads / one
+    # bounded STORE per call.
+    "preview_add_label": "expensive_ops",
+    "commit_add_label": "expensive_ops",
     "create_mailbox": "expensive_ops",
     "update_mailbox": "expensive_ops",
     "delete_mailbox": "expensive_ops",
@@ -431,6 +435,8 @@ ACCOUNT_GATED_OPERATIONS = {
     "commit_move_by_query",
     "preview_attachment_export",
     "commit_attachment_export",
+    "preview_add_label",
+    "commit_add_label",
 }
 
 SEND_OPERATIONS = {

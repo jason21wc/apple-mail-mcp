@@ -35,6 +35,7 @@ READ_ONLY_TOOLS: set[str] = {
     "get_statistics",
     "preview_move_by_query",
     "preview_attachment_export",
+    "preview_add_label",
     "get_attachment_content",
     "get_template",
     "render_template",
@@ -63,6 +64,8 @@ ADDITIVE_TOOLS: set[str] = {
     "create_mailbox",
     "create_draft",
     "create_rule",
+    # Adds one Gmail label; removes and moves nothing.
+    "commit_add_label",
 }
 
 MUTATING_TOOLS = DESTRUCTIVE_TOOLS | ADDITIVE_TOOLS
