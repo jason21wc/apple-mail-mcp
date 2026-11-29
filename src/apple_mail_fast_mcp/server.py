@@ -2624,6 +2624,19 @@ async def preview_add_label(
     ever ADDS one label: nothing is moved, unlabelled, flagged or deleted.
     Gmail accounts only.
 
+    Prerequisites, checked before any message is read:
+
+    - IMAP is set up for this account and for every account the list names
+      as holding a copy (an ``imap_required`` answer says which one is not).
+    - Gmail shows its All Mail folder over IMAP: in Gmail's settings, under
+      Labels, "Show in IMAP" is ticked for All Mail. It is the only folder
+      holding every message of a thread, so whole threads cannot be checked
+      without it, and the call fails with ``unsupported_account``. Tell the
+      user the cost before they turn it on: while it is on, the Mail app
+      also downloads All Mail, a second copy of the whole account. It can
+      be turned off again once the labelling is finished.
+    - The label already exists in Gmail.
+
     The list is a CSV file on this Mac, written by a script from two
     ``preview_attachment_export`` inventories (``manifest_only=true``). It
     needs these columns (others are ignored), one row per Gmail message:

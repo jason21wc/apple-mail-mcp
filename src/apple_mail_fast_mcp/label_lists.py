@@ -664,8 +664,31 @@ def _thread_criteria(threads: list[int]) -> list[Any]:
     return criteria
 
 
+def _require_all_mail(gmail: _Connector, client: Any) -> str:
+    """Gmail's All Mail folder, which the thread check cannot do without.
+
+    It is the only folder that holds every message of a thread whatever its
+    labels (a reply in Sent, an archived message with no label at all), so
+    it is the only place a whole thread can be seen. Gmail shows it over
+    IMAP only when "Show in IMAP" is on for it. Asked for first, before any
+    message is read, so a missing prerequisite is the first thing the
+    caller hears and not something found after the rest has run.
+    """
+    all_mail = gmail._find_all_mail_folder(client)
+    if not all_mail:
+        raise QueryMoveUnsupportedError(
+            "this Gmail account does not show its All Mail folder over IMAP, "
+            "and whole threads cannot be checked without it. In Gmail's "
+            "settings, under Labels, tick \"Show in IMAP\" for All Mail. "
+            "While it is on, the Mail app also downloads All Mail, which is "
+            "a second copy of the whole account; you can turn it off again "
+            "when the labelling is finished."
+        )
+    return all_mail
+
+
 def _check_threads(
-    gmail: _Connector, client: Any, work: _Work, budget: _Budget
+    client: Any, all_mail: str, work: _Work, budget: _Budget
 ) -> None:
     """Stage three: hold back every thread with a message that does not qualify.
 
@@ -682,13 +705,6 @@ def _check_threads(
     candidates = [r for r in work.rows if work.status.get(r.line) == _OK]
     if not candidates:
         return
-    all_mail = gmail._find_all_mail_folder(client)
-    if not all_mail:
-        raise QueryMoveUnsupportedError(
-            "this Gmail account does not show its All Mail folder over IMAP, "
-            "so whole threads cannot be checked. Turn on \"Show in IMAP\" for "
-            "All Mail in Gmail's settings."
-        )
     row_status: dict[int, str] = {}
     for row in work.rows:
         seen = work.seen.get(row.line)
@@ -843,6 +859,7 @@ def preview(
     timer = _Budget(budget, clock)
     with _reading(connector) as client:
         _require_gmail(connector, client, label)
+        all_mail = _require_all_mail(connector, client)
         validity = _uidvalidity(client.select_folder(source_mailbox, readonly=True))
         if validity is None:
             raise QueryMoveUnsupportedError(
@@ -851,7 +868,7 @@ def preview(
             )
         _read_gmail(client, work, validity, label, timer)
         _read_copies(connector, copies, work, timer)
-        _check_threads(connector, client, work, timer)
+        _check_threads(client, all_mail, work, timer)
     result, to_label = _report(work, label)
     if to_label:
         result["preview_id"] = store.put(LabelEntry(
