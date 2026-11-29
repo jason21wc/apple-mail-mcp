@@ -521,15 +521,21 @@ Two corpus modes:
 - ``source=None`` (default): search the given account/mailbox using
   the IMAP/AppleScript SEARCH path. ``account`` is required.
 - ``source=[id1, id2, ...]``: scope the search to the specific
-  messages identified by the given ids. ``account``/``mailbox`` are
-  ignored; the connector resolves each id self-sufficiently. The
+  messages identified by the given ids. A numeric Mail id needs
+  nothing more. An RFC Message-ID (it contains ``@``) is looked up
+  over IMAP in one mailbox, so pass the ``account`` and the
+  ``mailbox`` the messages are in (``mailbox`` defaults to INBOX). The
   resulting message dicts are post-filtered by the other criteria
   (``sender_contains``, ``read_status``, etc.) — full filter
   composition. The literal token ``"SELECTED"`` may appear in the
   list and is server-resolved at call time to Mail.app's current UI
   selection (zero-or-more messages). Mixed lists like
   ``["SELECTED", "12345"]`` are valid. Missing ids drop out silently
-  (partial-results).
+  (partial-results). An id whose lookup *failed* is listed in
+  ``unchecked`` with the reason, and the others are still returned; it
+  is not known to be absent. After three failed reads in a row the rest
+  of the list is not attempted and is listed there too. If no id gave a
+  definite answer, the call fails.
 
 For thread retrieval, call ``get_thread(message_id)`` to expand an
 anchor into thread member ids, then optionally pipe those ids into
@@ -538,8 +544,8 @@ anchor into thread member ids, then optionally pipe those ids into
 
 **Parameters:**
 
-- `account` (string, optional): Mail.app account display name (e.g., "Gmail", "iCloud") or UUID (from list_accounts). Required when ``source is None``; ignored when ``source`` is a list. Names are convenient but unstable across renames; UUIDs are stable.
-- `mailbox` (string, optional) (default: 'INBOX'): Mailbox name (default: "INBOX"). Ignored when ``source`` is a list.
+- `account` (string, optional): Mail.app account display name (e.g., "Gmail", "iCloud") or UUID (from list_accounts). Required when ``source is None``. With a ``source`` list it says where RFC Message-IDs are looked up. Names are convenient but unstable across renames; UUIDs are stable.
+- `mailbox` (string, optional) (default: 'INBOX'): Mailbox name (default: "INBOX"). With a ``source`` list, the mailbox RFC Message-IDs are looked up in.
 - `sender_contains` (string, optional): Filter by sender email/domain substring.
 - `subject_contains` (string, optional): Filter by subject keywords substring.
 - `read_status` (boolean, optional): Filter by read status (true=read, false=unread).

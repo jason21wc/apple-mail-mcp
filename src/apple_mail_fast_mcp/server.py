@@ -960,8 +960,19 @@ def _resolve_id_list_to_messages(
     include_attachments: bool = False,
     body_format: str = "text",
     missing_out: list[str] | None = None,
+    unchecked_out: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Resolve a mixed list of ids and ``SELECTED`` tokens to message dicts.
+
+    Fork-local: an id whose read *failed* (as opposed to "no such message")
+    is collected in ``unchecked_out`` with the reason, and the remaining ids
+    are still read. It is never put in ``missing_out``: a failed read is not
+    evidence that the message is absent. When nothing gave a definite answer
+    the first failure is raised. After a few failed reads in a row that each
+    cost time, the rest of the list is not attempted and is listed as such
+    (Mail is not answering, and each failed read can take a minute). Without
+    ``unchecked_out`` a failed read raises at once.
+
 
     ``SELECTED`` tokens expand inline to Mail.app's current UI selection
     (zero-or-more messages). Real ids are looked up via
@@ -977,13 +988,17 @@ def _resolve_id_list_to_messages(
     """
     selected_resolved: list[dict[str, Any]] | None = None
     out: list[dict[str, Any]] = []
-    for id_or_token in ids:
+    checked = 0  # definite answers: read, not there, or the selection read
+    slow_run = 0  # failed reads in a row that each cost time
+    first_failure: tuple[str, Exception] | None = None
+    for position, id_or_token in enumerate(ids):
         if id_or_token == _SELECTED_SENTINEL:
             if selected_resolved is None:
                 selected_resolved = mail.get_selected_messages(
                     include_content=include_content,
                     include_attachments=include_attachments,
                 )
+                checked += 1  # Mail answered
             out.extend(selected_resolved)
         else:
             try:
@@ -997,12 +1012,112 @@ def _resolve_id_list_to_messages(
                     body_format=body_format,
                 )
                 out.append(msg)
+                checked += 1
+                slow_run = 0
             except MailMessageNotFoundError:
                 # Partial-results: the id drops out, recorded if asked.
+                checked += 1
+                slow_run = 0
                 if missing_out is not None:
                     missing_out.append(id_or_token)
                 continue
+            except (MailAppleScriptError, MailMessageReadIncompleteError) as exc:
+                if unchecked_out is None:
+                    raise
+                first_failure = first_failure or (id_or_token, exc)
+                unchecked_out.append({
+                    "id": id_or_token,
+                    "reason": _unchecked_reason(id_or_token, exc, account, mailbox),
+                })
+                if not _is_instant_refusal(id_or_token, exc):
+                    slow_run += 1
+                if slow_run >= _UNCHECKED_GIVE_UP:
+                    # Mail or the server is not answering, and each of these
+                    # can take a minute: do not sit through the rest.
+                    unchecked_out.extend(
+                        {"id": later, "reason": _NOT_ATTEMPTED}
+                        for later in ids[position + 1:]
+                        if later != _SELECTED_SENTINEL
+                    )
+                    break
+    if first_failure is not None and not checked:
+        _raise_nothing_checked(*first_failure, account, mailbox)
     return _annotate_injection(_bound_message_bodies(out))
+
+
+_UNCHECKED_GIVE_UP = 3
+"""Failed reads in a row, each of which cost time, after which the rest of
+the list is not tried. A refusal that never reached Mail does not count."""
+
+_NOT_ATTEMPTED = (
+    f"not attempted: the {_UNCHECKED_GIVE_UP} reads before it failed in a "
+    "row, so Mail or the mail server does not seem to be answering. Try "
+    "again later."
+)
+
+
+def _is_instant_refusal(message_id: str, exc: Exception) -> bool:
+    """The connector's refusal to scan for a Message-ID (#415).
+
+    It is raised before anything is asked of Mail, so it costs no time and
+    says nothing about whether Mail is answering.
+    """
+    return (
+        isinstance(exc, MailAppleScriptError)
+        and "@" in message_id
+        and "#415" in str(exc)
+    )
+
+
+def _raise_nothing_checked(
+    message_id: str, exc: Exception, account: str | None, mailbox: str | None
+) -> None:
+    """Fail the call when no id gave a definite answer.
+
+    The error keeps its type. A refused Message-ID lookup is reworded, so
+    the caller is not told to pass the account and mailbox it passed.
+    """
+    if _is_instant_refusal(message_id, exc):
+        raise MailAppleScriptError(
+            _unchecked_reason(message_id, exc, account, mailbox)
+        ) from exc
+    raise exc
+
+
+def _unchecked_reason(
+    message_id: str, exc: Exception, account: str | None, mailbox: str | None
+) -> str:
+    """Why one id of a list could not be checked, in terms the caller can act on.
+
+    The connector refuses to look an RFC Message-ID up through AppleScript
+    (#415) and words that as "pass account and mailbox". When they *were*
+    passed, the real cause is that the IMAP lookup in that mailbox was not
+    available, so say that instead of asking for what was given.
+    """
+    if not _is_instant_refusal(message_id, exc):
+        return str(exc)
+    if account and mailbox:
+        return (
+            f"The IMAP lookup in mailbox {mailbox!r} was not available for "
+            "this id (IMAP is not set up for the account, the connection "
+            "failed, or the IMAP server does not know that mailbox name), "
+            "and a Message-ID is not looked up through Mail itself because "
+            "that scans every message. Check the mailbox name and IMAP "
+            "setup. After an IMAP failure the account is not tried over "
+            "IMAP again for about 30 seconds, so wait that long before "
+            "retrying."
+        )
+    return (
+        "A Message-ID is looked up over IMAP in one mailbox: pass the "
+        "account and the mailbox the message is in."
+    )
+
+
+def _unchecked_warning(unchecked: list[dict[str, str]]) -> str:
+    return (
+        f"{len(unchecked)} id(s) could not be checked and are listed in "
+        "`unchecked` with the reason. They are not known to be absent."
+    )
 
 
 def _max_body_bytes() -> int:
@@ -1150,15 +1265,21 @@ def search_messages(
     - ``source=None`` (default): search the given account/mailbox using
       the IMAP/AppleScript SEARCH path. ``account`` is required.
     - ``source=[id1, id2, ...]``: scope the search to the specific
-      messages identified by the given ids. ``account``/``mailbox`` are
-      ignored; the connector resolves each id self-sufficiently. The
+      messages identified by the given ids. A numeric Mail id needs
+      nothing more. An RFC Message-ID (it contains ``@``) is looked up
+      over IMAP in one mailbox, so pass the ``account`` and the
+      ``mailbox`` the messages are in (``mailbox`` defaults to INBOX). The
       resulting message dicts are post-filtered by the other criteria
       (``sender_contains``, ``read_status``, etc.) — full filter
       composition. The literal token ``"SELECTED"`` may appear in the
       list and is server-resolved at call time to Mail.app's current UI
       selection (zero-or-more messages). Mixed lists like
       ``["SELECTED", "12345"]`` are valid. Missing ids drop out silently
-      (partial-results).
+      (partial-results). An id whose lookup *failed* is listed in
+      ``unchecked`` with the reason, and the others are still returned; it
+      is not known to be absent. After three failed reads in a row the rest
+      of the list is not attempted and is listed there too. If no id gave a
+      definite answer, the call fails.
 
     For thread retrieval, call ``get_thread(message_id)`` to expand an
     anchor into thread member ids, then optionally pipe those ids into
@@ -1167,11 +1288,12 @@ def search_messages(
 
     Args:
         account: Mail.app account display name (e.g., "Gmail", "iCloud") or
-            UUID (from list_accounts). Required when ``source is None``;
-            ignored when ``source`` is a list. Names are convenient but
-            unstable across renames; UUIDs are stable.
-        mailbox: Mailbox name (default: "INBOX"). Ignored when ``source``
-            is a list.
+            UUID (from list_accounts). Required when ``source is None``.
+            With a ``source`` list it says where RFC Message-IDs are looked
+            up. Names are convenient but unstable across renames; UUIDs are
+            stable.
+        mailbox: Mailbox name (default: "INBOX"). With a ``source`` list,
+            the mailbox RFC Message-IDs are looked up in.
         sender_contains: Filter by sender email/domain substring.
         subject_contains: Filter by subject keywords substring.
         read_status: Filter by read status (true=read, false=unread).
@@ -1231,13 +1353,17 @@ def search_messages(
             # post-filter can match content. Force include_content=True for
             # the per-id fetch when these filters are set.
             need_body = bool(body_contains or text_contains)
+            unchecked: list[dict[str, str]] = []
             resolved = _resolve_id_list_to_messages(
                 source,
                 include_content=need_body,
                 account=account,
                 mailbox=mailbox,
                 include_attachments=include_attachments,
+                unchecked_out=unchecked,
             )
+            if unchecked:
+                warnings.append(_unchecked_warning(unchecked))
             filtered = _apply_search_filters(
                 resolved,
                 sender_contains,
@@ -1276,6 +1402,8 @@ def search_messages(
                 "messages": filtered,
                 "count": len(filtered),
             }
+            if unchecked:
+                response["unchecked"] = unchecked
             if warnings:
                 response["warnings"] = warnings
             return _mark_untrusted(response, bool(filtered))
@@ -1365,6 +1493,15 @@ def search_messages(
             "error": str(e),
             "error_type": "validation_error",
         }
+    except MailMessageReadIncompleteError as e:
+        return {"success": False, "error": str(e), "error_type": "message_read_incomplete"}
+    except MailAppleScriptError as e:
+        logger.error(f"Error reading messages through AppleScript: {e}")
+        return {
+            "success": False,
+            "error": str(e),
+            "error_type": "applescript_error",
+        }
     except Exception as e:
         logger.error(f"Error searching messages: {e}")
         return {
@@ -1430,8 +1567,12 @@ def get_messages(
         Dictionary containing the list of messages and count, plus
         ``not_found`` (the unresolved ids) when any id dropped out. Each message
         includes ``to`` and ``cc`` (recipient strings) on the IMAP path.
-        Failed AppleScript reads return ``success: False`` with
-        ``error_type: "applescript_error"``; they are not missing messages.
+        An id whose read *failed* is not a missing message: it is listed in
+        ``unchecked`` (``id`` and ``reason``) with a ``warnings`` entry, and
+        the other ids are still returned. After three failed reads in a row
+        the rest of the list is not attempted and is listed there too. When
+        no id gave a definite answer the call fails (``success: False``,
+        ``error_type: "applescript_error"`` or ``"message_read_incomplete"``).
         Each message body is bounded to 1 MB of UTF-8 text (override via
         ``APPLE_MAIL_MCP_MAX_BODY_BYTES``) and scrubbed of transport-hostile
         characters so a large or malformed body can't crash the server
@@ -1466,6 +1607,7 @@ def get_messages(
         logger.info(f"Getting messages: {len(message_ids)} ids")
 
         not_found: list[str] = []
+        unchecked: list[dict[str, str]] = []
         messages = _resolve_id_list_to_messages(
             message_ids,
             include_content=include_content,
@@ -1475,6 +1617,7 @@ def get_messages(
             include_attachments=include_attachments,
             body_format=body_format,
             missing_out=not_found,
+            unchecked_out=unchecked,
         )
 
         operation_logger.log_operation(
@@ -1490,6 +1633,9 @@ def get_messages(
         }
         if not_found:
             response["not_found"] = not_found
+        if unchecked:
+            response["unchecked"] = unchecked
+            response["warnings"] = [_unchecked_warning(unchecked)]
         # Mark as untrusted external content (fires even for
         # include_content=False — sender/subject are attacker-controlled too).
         return _mark_untrusted(response, bool(messages))
