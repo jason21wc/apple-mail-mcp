@@ -7,6 +7,8 @@ import asyncio
 import atexit
 import logging
 import os
+import shlex
+import shutil
 import sys
 import tempfile
 from collections.abc import Callable
@@ -18,7 +20,7 @@ from fastmcp import Context, FastMCP
 from fastmcp.server.elicitation import AcceptedElicitation
 from pydantic import BeforeValidator
 
-from . import attachment_exports, query_moves, search_summary
+from . import attachment_exports, build_info, query_moves, search_summary
 from .drafts import DraftStateStore, SeedRecord
 from .exceptions import (
     MailAccountNotFoundError,
@@ -32,6 +34,7 @@ from .exceptions import (
     MailDraftNotFoundError,
     MailImapMoveUnsupportedError,
     MailImapRequiredError,
+    MailKeychainEntryNotFoundError,
     MailKeychainError,
     MailMailboxNotEmptyError,
     MailMailboxNotFoundError,
@@ -278,6 +281,12 @@ def list_accounts() -> dict[str, Any]:
     account type, and enabled state. Account ids are stable across name
     changes; prefer them over names for identifying accounts.
 
+    Also returns ``server_build``: the server's version, the commit it was
+    started from, the commit now on disk, and ``restart_needed`` (true when
+    they differ, null when either is unknown). Check it before relying on a
+    recently added tool or argument. It compares commits, so it does not
+    notice uncommitted edits.
+
     Returns:
         Dictionary containing the accounts list.
 
@@ -303,6 +312,10 @@ def list_accounts() -> dict[str, Any]:
             "success": True,
             "accounts": accounts,
             "count": len(accounts),
+            # Fork-local: lets a caller confirm which build it is talking
+            # to, and see when a restart is needed, before it relies on a
+            # recent change.
+            "server_build": build_info.report(),
         }
 
     except Exception as e:
@@ -1760,19 +1773,56 @@ _QUERY_MOVE_ERROR_TYPES: tuple[tuple[type[Exception], str], ...] = (
 )
 
 
-def _query_move_error(operation: str, exc: Exception) -> dict[str, Any]:
+def _imap_setup_command(account: str) -> str | None:
+    """The shell command that stores an IMAP password for ``account``.
+
+    Spelled with the full path of this installation's own executable: the
+    bare name is usually not on the shell's PATH. The account is quoted, so
+    whatever it contains is one argument, and joined to its flag, so a name
+    that begins with a dash is not taken for an option. None when no safe
+    command can be given: a name with characters that do not print (control
+    or direction-changing ones) could read differently from what would run.
+    """
+    if not account or not account.isprintable():
+        return None
+    beside = Path(sys.executable).parent / "apple-mail-fast-mcp"
+    found = str(beside) if beside.is_file() else shutil.which("apple-mail-fast-mcp")
+    if not found or not Path(found).is_absolute():
+        return None
+    return shlex.join([found, "setup-imap", f"--account={account}"])
+
+
+def _query_move_error(
+    operation: str, exc: Exception, account: str | None = None
+) -> dict[str, Any]:
     """Map a query-move failure to the structured error shape.
 
     Anything not listed (an IMAP protocol or network error) is reported as
     ``imap_error``: there is no AppleScript fallback for these tools, so the
     caller must see that IMAP itself failed.
+
+    When the failure is that ``account`` has no stored IMAP password, the
+    answer also carries ``setup_command``: the command the user runs in a
+    terminal to store one.
     """
     error_type = next(
         (name for cls, name in _QUERY_MOVE_ERROR_TYPES if isinstance(exc, cls)),
         "imap_error",
     )
     logger.error("%s failed (%s): %s", operation, error_type, exc)
-    return {"success": False, "error": str(exc), "error_type": error_type}
+    result: dict[str, Any] = {
+        "success": False, "error": str(exc), "error_type": error_type,
+    }
+    if account and isinstance(exc, MailKeychainEntryNotFoundError):
+        command = _imap_setup_command(account)
+        if command:
+            result["setup_command"] = command
+            result["setup_note"] = (
+                "This account has no IMAP password stored. The user runs "
+                "setup_command in their own terminal, which asks for the "
+                "password there; then call again."
+            )
+    return result
 
 
 @_tool(
@@ -1898,7 +1948,7 @@ def preview_move_by_query(
             {"success": True, **result}, has_content=bool(result.get("senders"))
         )
     except Exception as e:
-        return _query_move_error(operation, e)
+        return _query_move_error(operation, e, account)
 
 
 @_tool(
@@ -2077,12 +2127,14 @@ class _LazyExportConnector:
         return getattr(self._resolved(), "_email", None)
 
 
-def _export_error(operation: str, exc: Exception) -> dict[str, Any]:
+def _export_error(
+    operation: str, exc: Exception, account: str | None = None
+) -> dict[str, Any]:
     """Like ``_query_move_error``, with the save directory's own failures."""
     if isinstance(exc, attachment_exports.ExportDirectoryError):
         logger.error("%s failed (directory_error): %s", operation, exc)
         return {"success": False, "error": str(exc), "error_type": "directory_error"}
-    return _query_move_error(operation, exc)
+    return _query_move_error(operation, exc, account)
 
 
 @_tool(
@@ -2161,9 +2213,12 @@ async def preview_attachment_export(
         manifest_only: List the matching messages in the manifest and save
             no files. The commit writes rows with status "listed" from the
             headers the preview already read (message id, subject, received
-            date, sender, to, cc) and downloads no message, so thousands of
-            messages take one or two commit calls. The naming options and
-            if_exists do not apply.
+            date, sent date, sender, to, cc, message size) and downloads no
+            message, so thousands of messages take one or two commit calls.
+            The naming options and if_exists do not apply. Runs into one
+            folder append to one manifest, each row naming its account and
+            mailbox, so one folder can inventory many mailboxes; keep an
+            inventory and a real export in separate folders.
         recipient_contains: Only messages with this text in To or Cc (for
             mail where someone is a recipient, not the sender). Use a full
             address on iCloud.
@@ -2177,8 +2232,10 @@ async def preview_attachment_export(
         (left out because an earlier export's manifest and files show them
         done; only with if_exists="skip"); ``pattern_no_match`` (subjects the
         pattern does not fit); ``duplicate_target_paths`` (messages that
-        would be given the same path as another: add a token that tells them
-        apart, or choose if_exists="suffix"; null, with ``duplicate_check``
+        would be given the same path as another, of which only the first is
+        saved: add a token that tells them apart, or choose
+        if_exists="suffix", as ``duplicate_hint`` says; null, with
+        ``duplicate_check``
         saying why, when the names depend only on each attachment's own
         name and so cannot be judged before download); ``oldest_date`` /
         ``newest_date``; ``senders``; ``total_message_bytes``;
@@ -2250,7 +2307,7 @@ async def preview_attachment_export(
             has_content=bool(result.get("sample_paths") or result.get("senders")),
         )
     except Exception as e:
-        return _export_error(operation, e)
+        return _export_error(operation, e, account)
 
 
 def _export_directory(save_directory: str) -> tuple[dict[str, Any] | None, Path]:
@@ -2564,7 +2621,7 @@ def _grouped_statistics(
             group_limit=group_limit,
         )
     except Exception as exc:  # noqa: BLE001 - mapped to a structured error
-        return _query_move_error("get_statistics", exc)
+        return _query_move_error("get_statistics", exc, account)
 
     if by == "domain":
         top_senders = [

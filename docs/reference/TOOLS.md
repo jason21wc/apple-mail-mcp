@@ -627,7 +627,7 @@ At least one of `sender_contains`, `recipient_contains`, `subject_contains`, `da
 
 **Error Types:**
 - `validation_error`: Open or blank selector, bad date, same source and destination, control characters
-- `imap_required`: No IMAP credentials for the account. Run `apple-mail-fast-mcp setup-imap --account <name>`
+- `imap_required`: No IMAP credentials for the account. Run `apple-mail-fast-mcp setup-imap --account <name>`; when no password is stored, `setup_command` in the answer gives that command with the executable's full path
 - `unsupported_account`: Gmail account, or the server did not report UIDVALIDITY for the source mailbox
 - `imap_move_unsupported`: Server advertises neither `MOVE` nor `UIDPLUS`
 - `account_not_found` / `not_found`: Account or destination mailbox does not exist
@@ -798,7 +798,7 @@ preview_attachment_export(
 
 - `sample_paths` shows up to five paths with `NAME.EXT` standing in for the attachment's own name, which is not known until the message is downloaded (`sample_note` says so whenever the templates use it).
 - `pattern_no_match` counts subjects `subject_pattern` does not fit (or whose date does not parse). They are not exported and not guessed at; each gets a manifest row.
-- `duplicate_target_paths` counts messages that would be given the same path as another (a report sent twice, say). Add a token that tells them apart (`{uid}`, `{received:%H%M}`) or choose `if_exists="suffix"`. It is judged on everything in the name except the attachment's own name. When the templates use nothing but the attachment's own name (the default `{name}`), it cannot be judged before download: the value is `null` and `duplicate_check` says why.
+- `duplicate_target_paths` counts messages that would be given the same path as another (a report sent twice, say). Add a token that tells them apart (`{uid}`, `{received:%H%M}`) or choose `if_exists="suffix"`. It is judged on everything in the name except the attachment's own name. When the templates use nothing but the attachment's own name (the default `{name}`), it cannot be judged before download: the value is `null` and `duplicate_check` says why. When the count is above zero, `duplicate_hint` says in a sentence what the chosen `if_exists` will do about it. Do not read the count as noise: with `"skip"` only the first message of each shared path is saved and the rest are recorded `name_collision`; with `"overwrite"` only the last is kept. When the name includes the attachment's own name, the count is of messages that would clash if their attachments are named alike.
 - `already_exported` (only with `if_exists="skip"`): messages left out because an earlier export's manifest names their files **and** those files are still there at the recorded size. See "Resuming" under `commit_attachment_export`.
 - `preview_id` is `null` when there is nothing to export, and in two bounded cases:
   - `over_limit: true` (more than 2,000 messages): `suggested_windows` lists date ranges to preview one at a time, as for `preview_move_by_query`.
@@ -808,7 +808,7 @@ preview_attachment_export(
 
 - `validation_error`: a bad template, token, pattern, date, `if_exists`, or no filter at all
 - `directory_not_found`, `invalid_directory`: `save_directory` does not exist or is not a directory
-- `imap_required`: IMAP is not set up for the account
+- `imap_required`: IMAP is not set up for the account. When no password is stored for it, the answer carries `setup_command`: the exact command, with the full path of this installation's executable, for the user to run in their own terminal (it asks for the password there). `preview_move_by_query` and the IMAP-only path of `get_statistics` do the same.
 - `account_not_found`, `not_found`: account or mailbox not found
 - `imap_error`: IMAP failed (there is no fallback)
 
@@ -877,7 +877,15 @@ Downloads the previewed messages a slice at a time and writes their attachments 
 - `no_matching_attachment`, `pattern_no_match`, `too_large`, `missing` (gone since the preview), `errors`: messages or attachments that produced no file. Each has a manifest row. `errors` covers anything that could not be exported: a file that could not be written, a message that could not be parsed or came back with an empty body, a name the export keeps for itself, or more than 200 attachments on one message (the first 200 are exported).
 - `server_slow: true` with `retry_after_seconds` after a timeout: wait before calling again.
 
-**The manifest.** `export_manifest.csv` in `save_directory`, one row per attachment (or one per message that produced no file): `exported_at, account, mailbox, uidvalidity, uid, message_id, subject, date_received, sender, to, cc, attachment_index, attachment_name, saved_path, size, sha256, status, note, export_key`. `saved_path` is relative to `save_directory`. A manifest written before the `to` and `cc` columns were added (2026-11-27) is refused as "not a manifest this tool wrote": move it aside or use a new folder. `date_received` is the server's time in UTC with its offset (`+00:00`); rows written before that (no offset) are not recognised by a resume, so those messages are downloaded once more. They are then recorded `identical_existing`, unless the file name uses `{received}` or `{sent}` with a time of day: those tokens now use the clock offset in force on the message's own date, so a name can differ by an hour from one made earlier across a daylight-saving change, and a second file is written. `export_key` is a short fingerprint of the naming and filter settings the row was made with. To check an export, compare the rows whose status is `saved`, `renamed`, `overwritten` or `identical_existing` against the files (size and sha256). A cell that begins with `=`, `+`, `-`, `@`, tab or carriage return is written with a leading `'`, so a subject cannot run as a formula when the file is opened in a spreadsheet.
+**The manifest.** `export_manifest.csv` in `save_directory`, one row per attachment (or one per message that produced no file): `exported_at, account, mailbox, uidvalidity, uid, message_id, subject, date_received, sender, to, cc, attachment_index, attachment_name, saved_path, size, sha256, status, note, export_key, date_sent`. `saved_path` is relative to `save_directory`. `size` is the saved file's size on a file row and the whole message's size, as the server reports it, on a `listed` row (empty when the server gave none). `date_sent` is the message's own `Date:` header, in UTC with its offset when the header named a zone, as written when it did not, and empty when there is none. A manifest written before `date_sent` was added (2026-11-28) is brought up to the current header the next time a commit writes to it: only the header line changes, the rows are kept byte for byte, and their `date_sent` reads as empty. The upgrade is one-way: a server still running older code (see `server_build` on `list_accounts`) then calls the manifest "not a manifest this tool wrote". Restart that server; do not move the manifest aside, which would discard the record a resume relies on. A manifest written before the `to` and `cc` columns were added (2026-11-27), or any other file of that name, is refused as "not a manifest this tool wrote": move it aside or use a new folder. `date_received` is the server's time in UTC with its offset (`+00:00`); rows written before that (no offset) are not recognised by a resume, so those messages are downloaded once more. They are then recorded `identical_existing`, unless the file name uses `{received}` or `{sent}` with a time of day: those tokens now use the clock offset in force on the message's own date, so a name can differ by an hour from one made earlier across a daylight-saving change, and a second file is written. `export_key` is a short fingerprint of the naming and filter settings the row was made with. To check an export, compare the rows whose status is `saved`, `renamed`, `overwritten` or `identical_existing` against the files (size and sha256). A cell that begins with `=`, `+`, `-`, `@`, tab or carriage return is written with a leading `'`, so a subject cannot run as a formula when the file is opened in a spreadsheet.
+
+**What a manifest is good for, and its limits.**
+
+- One folder can hold an inventory of many mailboxes and several accounts. Every run appends to the same manifest, and each row names its `account` and `mailbox`, so there is no need for a folder per mailbox.
+- Keep an inventory (`manifest_only`) and a real export in **separate** folders. A resume matches rows by Message-ID and received time without regard to mailbox, and the two kinds of rows are easier to read apart.
+- A manifest records what was in the mailbox at `exported_at`. It is not a live view: mail moved or deleted since is still listed. Before acting on a row (labelling or moving the message it names), check that the message is still there.
+- To match the same message across two accounts, do not rely on Message-ID alone: the sender chooses it, and the subject and sender address too. Agreement on `date_sent` and on `size` as well is much harder to get by accident. Allow a small difference in `size`, because each server adds its own headers.
+- The same Message-ID can appear on several rows of one mailbox: those are real duplicate copies, each with its own `uid`.
 
 **Resuming.** A server restart drops pending previews (they are held in memory). Preview again with the same arguments: with `if_exists="skip"` the preview leaves out messages an earlier run finished, so only what is left is downloaded. The files are the authority; the manifest only says which message made which file. A message is left out only when, in its most recent manifest rows made with the **same naming and filter settings**:
 
@@ -1758,12 +1766,20 @@ List all configured email accounts in Apple Mail, with identity, type, and enabl
       "enabled": true
     }
   ],
-  "count": 1
+  "count": 1,
+  "server_build": {
+    "version": "0.11.0",
+    "commit_at_start": "908f67c8e477",
+    "commit_on_disk": "908f67c8e477",
+    "restart_needed": false,
+    "started_at": "2026-11-28T18:02:11+00:00"
+  }
 }
 ```
 
 **Field notes:**
 
+- `server_build` (fork-local): which build is answering. `commit_at_start` is the checkout's commit when the server started and `commit_on_disk` is the one there now; `restart_needed` is `true` when they differ, which means newer code is on disk and the client must be restarted to load it. It is `null` when either commit could not be read (shown as `"unknown"`, for example an installed copy with no checkout). Check it before relying on a recently added tool or argument. Commits are compared, so an edit that was never committed is not noticed.
 - `id`: Account UUID. Stable across display-name changes; future tools may accept this in place of `name`.
 - `account_type`: One of `imap`, `pop`, `iCloud`, `hotmail`, `iCal`, `smtp`. Derived from Mail's internal type constant.
 - `enabled`: `false` for accounts the user has disabled in Mail.app preferences.

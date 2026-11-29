@@ -126,7 +126,8 @@ class StrictClient:
                     for a in row.get("cc", ())
                 ) or None
                 data[b"ENVELOPE"] = Envelope(
-                    row["received"], row["subject"].encode(), (addr,), (addr,),
+                    row.get("sent", row["received"]), row["subject"].encode(),
+                    (addr,), (addr,),
                     (addr,), to, cc, None, None, row["message_id"].encode(),
                 )
             if "BODYSTRUCTURE" in parts and not self.hide_structure:
