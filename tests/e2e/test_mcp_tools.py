@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from apple_mail_fast_mcp import attachment_exports, query_moves, server
+from apple_mail_fast_mcp import attachment_exports, label_lists, query_moves, server
 from apple_mail_fast_mcp.exceptions import (
     MailAppleScriptError,
     MailDraftError,
@@ -28,6 +28,11 @@ from apple_mail_fast_mcp.templates import Template, TemplateStore
 from tests.unit.test_attachment_exports import FakeConnector as ExportConnector
 from tests.unit.test_attachment_exports import StrictClient as ExportClient
 from tests.unit.test_attachment_exports import _reports as _export_reports
+from tests.unit.test_label_lists import LABEL as LABEL_NAME
+from tests.unit.test_label_lists import SOURCE as LABEL_SOURCE
+from tests.unit.test_label_lists import World as LabelWorld
+from tests.unit.test_label_lists import _line as _label_line
+from tests.unit.test_label_lists import _write as _write_label_list
 from tests.unit.test_query_moves import FakeConnector, _client
 
 pytestmark = pytest.mark.e2e
@@ -55,6 +60,9 @@ EXPECTED_TOOLS = {
     # Bulk attachment export (fork-local)
     "preview_attachment_export",
     "commit_attachment_export",
+    # Add a Gmail label to a listed set (fork-local)
+    "preview_add_label",
+    "commit_add_label",
     "save_attachments",
     "create_mailbox",
     "update_mailbox",
@@ -128,6 +136,11 @@ class TestToolRegistration:
                 {"account", "mailbox", "save_directory"},
             ),
             ("commit_attachment_export", {"preview_id", "max_count"}),
+            (
+                "preview_add_label",
+                {"account", "source_mailbox", "label", "list_file"},
+            ),
+            ("commit_add_label", {"preview_id", "max_count"}),
             ("delete_draft", {"draft_id"}),
         ],
     )
@@ -157,6 +170,9 @@ _TMP_FILE = "__TMP_FILE__"
 _PREVIEW_ID = "__PREVIEW_ID__"
 # Likewise for commit_attachment_export (``export_preview_id`` fixture).
 _EXPORT_PREVIEW_ID = "__EXPORT_PREVIEW_ID__"
+# And for the label tools (``label_preview_id`` fixture), plus its list file.
+_LABEL_PREVIEW_ID = "__LABEL_PREVIEW_ID__"
+_LABEL_LIST = "__LABEL_LIST__"
 
 
 # (tool_name, call_args, connector_method, connector_return_value)
@@ -262,6 +278,23 @@ INVOCATION_CASES: list[tuple[str, dict[str, Any], str | None, Any]] = [
     (
         "commit_attachment_export",
         {"preview_id": _EXPORT_PREVIEW_ID, "max_count": 10},
+        None,
+        None,
+    ),
+    (
+        "preview_add_label",
+        {
+            "account": "GmailTest",
+            "source_mailbox": LABEL_SOURCE,
+            "label": LABEL_NAME,
+            "list_file": _LABEL_LIST,
+        },
+        None,
+        None,
+    ),
+    (
+        "commit_add_label",
+        {"preview_id": _LABEL_PREVIEW_ID, "max_count": 10},
         None,
         None,
     ),
@@ -378,6 +411,34 @@ class TestToolInvocation:
             if_exists="skip",
         ))
 
+    @pytest.fixture
+    def label_preview_id(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, export_preview_id: str
+    ) -> str:
+        """Back the label tools with a fake Gmail and a fake second account,
+        write a two-row list file, and seed one preview holding a third
+        message. Other accounts keep the export fixture's connector."""
+        world = LabelWorld()
+        for uid in (1, 2):
+            world.pair(uid)
+        _write_label_list(tmp_path / "pairs.csv", [_label_line(1), _label_line(2)])
+        held = world.pair(3)
+        earlier = server._export_connector
+        connectors = {"GmailTest": world.gmail_conn, "iCloud": world.icloud_conn}
+        monkeypatch.setattr(
+            server, "_export_connector",
+            lambda name: connectors.get(name) or earlier(name),
+        )
+        monkeypatch.setattr(server, "_label_store", world.store)
+        monkeypatch.setattr(
+            server, "_label_receipts_path", lambda: tmp_path / "label_receipts.jsonl"
+        )
+        preview = label_lists.preview(
+            world.gmail_conn, world.copies, world.store, account="GmailTest",
+            source_mailbox=LABEL_SOURCE, label=LABEL_NAME, rows=[held],
+        )
+        return str(preview["preview_id"])
+
     @pytest.mark.parametrize(
         "tool_name,call_args,connector_method,connector_return",
         INVOCATION_CASES,
@@ -393,6 +454,7 @@ class TestToolInvocation:
         connector_return: Any,
         query_move_preview_id: str,
         export_preview_id: str,
+        label_preview_id: str,
     ) -> None:
         mock_mail.max_attachment_bytes = 100 * 1024 * 1024
         # Materialize tmp_path-dependent sentinels. save_attachments requires
@@ -407,6 +469,10 @@ class TestToolInvocation:
                 resolved_args[key] = query_move_preview_id
             elif value == _EXPORT_PREVIEW_ID:
                 resolved_args[key] = export_preview_id
+            elif value == _LABEL_PREVIEW_ID:
+                resolved_args[key] = label_preview_id
+            elif value == _LABEL_LIST:
+                resolved_args[key] = str(tmp_path / "pairs.csv")
             elif isinstance(value, list) and _TMP_FILE in value:
                 tmp_file.write_text("dummy")
                 resolved_args[key] = [
@@ -454,6 +520,12 @@ class TestToolInvocation:
             assert result.structured_content["saved"] == 2
             assert result.structured_content["outcome"] == "complete"
             assert (tmp_path / "1 email.txt").is_file()
+        elif tool_name == "preview_add_label":
+            assert result.structured_content["to_label"] == 2
+            assert result.structured_content["preview_id"]
+        elif tool_name == "commit_add_label":
+            assert result.structured_content["labelled"] == 1
+            assert result.structured_content["outcome"] == "complete"
         elif tool_name == "list_templates":
             assert result.structured_content["templates"] == [
                 {"name": "smoke", "subject": "Hello {person}"}]

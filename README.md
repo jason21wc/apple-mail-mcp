@@ -8,7 +8,7 @@ An MCP server that provides programmatic access to Apple Mail, enabling AI assis
 
 > ⚠️ **Pre-1.0 — expect breaking changes.** The MCP tool surface (tool names, parameters, return shapes) is still evolving as the project matures. Pin to a specific version (for example, `apple-mail-fast-mcp==0.11.0`) and review the [CHANGELOG](CHANGELOG.md) before upgrading.
 
-## Tools (29)
+## Tools (31)
 
 Grouped by lifecycle:
 
@@ -17,6 +17,7 @@ Grouped by lifecycle:
 - **Message actions** — `update_message` (read/flag/move in one pass), `delete_messages` (→ Trash), `save_attachments` (to disk, byte-capped).
 - **Bulk move by query** — `preview_move_by_query` (read-only: what a filter matches, held as an exact set) and `commit_move_by_query` (moves that set, about 20 seconds of work per call). IMAP only.
 - **Bulk attachment export by query** — `preview_attachment_export` (read-only: what a filter matches and where each file would go) and `commit_attachment_export` (downloads that set and saves the attachments under templated names, with a manifest CSV; about 20 seconds of work per call). Mail is only read. IMAP only.
+- **Label Gmail messages that have a copy elsewhere** — `preview_add_label` (read-only: checks a listed set of Gmail messages and their copies in another account, live, whole threads only) and `commit_add_label` (adds one existing Gmail label to the set that checked out). Nothing is moved or deleted. Gmail only.
 - **Drafts** — `create_draft` (new / reply / forward, optionally `send_now`), `update_draft`, `delete_draft`.
 - **Mailbox CRUD** — `create_mailbox`, `update_mailbox` (rename or move), `delete_mailbox`.
 - **Rules** — `create_rule`, `update_rule`, `delete_rule`.
