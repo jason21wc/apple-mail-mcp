@@ -37,8 +37,8 @@ Search for messages matching specified criteria.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `account` | string | Conditional | None | Account name (e.g., "Gmail", "iCloud"). Required when `source` is None; ignored when `source` is a list. |
-| `mailbox` | string | No | "INBOX" | Mailbox/folder name. Ignored when `source` is a list. |
+| `account` | string | Conditional | None | Account name (e.g., "Gmail", "iCloud"). Required when `source` is None. With a `source` list it says where RFC Message-IDs (ids containing `@`) are looked up over IMAP; numeric Mail ids do not need it. |
+| `mailbox` | string | No | "INBOX" | Mailbox/folder name. With a `source` list, the mailbox RFC Message-IDs are looked up in. An id whose lookup failed is returned in `unchecked` with the reason, not dropped as missing. |
 | `sender_contains` | string | No | None | Filter by sender email or domain |
 | `subject_contains` | string | No | None | Filter by subject keywords |
 | `read_status` | boolean | No | None | Filter by read status (true=read, false=unread) |
@@ -57,7 +57,7 @@ Search for messages matching specified criteria.
 - Returns metadata-only rows (id, subject, sender, date_received, read_status, flagged). For full bodies, pipe the result ids into `get_messages([ids])`.
 - Malformed `date_from` / `date_to` raise `error_type: validation_error`. Only ISO 8601 YYYY-MM-DD is accepted; relative dates like "7 days ago" are not supported.
 - `has_attachment` is filtered after the initial server-side match because Mail.app rejects attachment predicates inside its `whose` clause.
-- `source=[ids]` (folded-in `get_selected_messages` and the `thread_of` use case) scopes the search to a specific id list. Filter parameters (`sender_contains`, `read_status`, etc.) compose with `source` — the resolved messages are post-filtered. The literal token `"SELECTED"` may appear in the list and is server-resolved to Mail.app's current UI selection (zero-or-more ids); mixed lists like `["SELECTED", "12345"]` are valid. Returns `account: null` and `mailbox: null` in the response. Missing ids drop out silently (partial-results convention).
+- `source=[ids]` (folded-in `get_selected_messages` and the `thread_of` use case) scopes the search to a specific id list. Filter parameters (`sender_contains`, `read_status`, etc.) compose with `source` — the resolved messages are post-filtered. The literal token `"SELECTED"` may appear in the list and is server-resolved to Mail.app's current UI selection (zero-or-more ids); mixed lists like `["SELECTED", "12345"]` are valid. Returns `account: null` and `mailbox: null` in the response. Missing ids drop out silently (partial-results convention). An RFC Message-ID (an id containing `@`) is looked up over IMAP in one mailbox, so pass the `account` and `mailbox` the messages are in. An id whose lookup *failed* is returned in `unchecked` (`id` and `reason`), with a `warnings` entry, and the other ids are still returned; it is not known to be absent (fork-local). After three failed reads in a row the rest of the list is not attempted and is listed in `unchecked` too. When no id gave a definite answer the call fails.
 - For thread retrieval, call `get_thread(message_id)` to expand an anchor into thread member ids; pipe those ids into `source=[ids]` for filtered metadata.
 - Omitting both `account` and `source` returns `error_type: validation_error`.
 - `include_attachments` defaults to **false** for `search_messages` (unlike `get_messages` which defaults to true). Reason: search results can span 50+ rows, and the AppleScript fallback path enumerates attachments per row — measured 1s for 50 messages but 97s for 100 cold-cache messages on a 47k-message Gmail INBOX (#142). To get attachment metadata for a small known set, prefer the two-step: `search_messages(...)` to get ids → `get_messages([those_ids])` (default-on attachments, bounded cardinality).
@@ -70,7 +70,7 @@ When the call commits to the AppleScript path **and** a body/text filter is set,
 
 **Warnings field:**
 
-`search_messages` responses may include an optional `warnings: list[str]` field that surfaces proactive cost concerns before slow paths run. The field is **omitted** when there are no warnings (don't pollute the cheap-call default case). Currently only fires for AppleScript-path body/text search; future detection conditions may extend the mechanism. Example:
+`search_messages` responses may include an optional `warnings: list[str]` field that surfaces proactive cost concerns before slow paths run. The field is **omitted** when there are no warnings (don't pollute the cheap-call default case). It fires for AppleScript-path body/text search, and when a `source` list has ids that could not be checked (see `unchecked` above); future detection conditions may extend the mechanism. Example:
 
 ```json
 {
@@ -148,6 +148,7 @@ search_messages(
 
 - `account_not_found`: Specified account doesn't exist
 - `not_found`: Mailbox not found
+- `applescript_error`, `message_read_incomplete`: with a `source` list, no id gave a definite answer (a read failed; the messages are not known to be absent)
 - `unknown`: Unexpected error occurred
 
 ---
@@ -168,7 +169,7 @@ Retrieve full details of one or more messages, with bodies. Returns a list (alwa
 | `include_attachments` | boolean | No | true | When true, each message gains an `attachments: [{name, mime_type, size, downloaded}]` field. Default on for `get_messages` because id-list cardinality is bounded (typically 1-10) — cost is acceptable on both paths. |
 
 **Notes:**
-- Genuinely missing ids are listed in `not_found`, present only when an id is absent; `messages` contains whatever was found (partial-results convention). A failed read is an error, not evidence that the message is absent. AppleScript attachment/read failures return `success: false`, `error_type: "applescript_error"`. An IMAP message returned without required envelope metadata fails with `error_type: "message_read_incomplete"`, rather than appearing in `not_found`.
+- Genuinely missing ids are listed in `not_found`, present only when an id is absent; `messages` contains whatever was found (partial-results convention). A failed read is not evidence that the message is absent. When some ids were checked and the read of others failed, the failed ones are listed in `unchecked` (each with `id` and `reason`), a `warnings` entry says so, and the rest are returned (fork-local; `search_messages` with a `source` list does the same). After three failed reads in a row the rest of the list is not attempted and is listed in `unchecked` as such. When no id gave a definite answer, AppleScript attachment/read failures return `success: false`, `error_type: "applescript_error"`. An IMAP message returned without required envelope metadata fails with `error_type: "message_read_incomplete"`, rather than appearing in `not_found`.
 - Numeric Mail IDs use indexed AppleScript lookup even when IMAP is configured. RFC Message-IDs use IMAP with account/mailbox hints; an unavailable IMAP path must not start an unindexed all-message scan.
 - If Mail cannot provide an attachment's MIME type (`-10000`, `-1728`, or a missing/empty value), that attachment remains in its original position with `name`, `size`, and `downloaded`. Its `mime_type` is omitted and `metadata_warnings: [{"field": "mime_type", "error_code": ...}]` explains the missing field. This also applies to attachment metadata returned by search and selection. Other read failures still return an error; no MIME type is guessed from the filename.
 - The `"SELECTED"` sentinel is resolved server-side via `mail.get_selected_messages()` at call time. Empty selection expands to nothing.
