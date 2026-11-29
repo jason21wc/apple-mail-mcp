@@ -908,7 +908,7 @@ class TestReadList:
         [
             {"uid": "12abc"}, {"uid": "-3"}, {"uid": "0"}, {"uid": "1.0"}, {"uid": ""},
             {"copy_uid": "x"}, {"uidvalidity": ""}, {"copy_uidvalidity": "1e3"},
-            {"message_id": ""}, {"message_id": "a\x00b@example.org"},
+            {"message_id": ""}, {"message_id": "a\x01b@example.org"},
             {"message_id": "x" * 999 + "@example.org"}, {"uid": "4294967296"},
             {"uid": "9" * 100}, {"copy_mailbox": "m" * 256},
             {"copy_mailbox": ""}, {"copy_mailbox": "a\rb"}, {"copy_account": ""},
@@ -984,6 +984,16 @@ class TestReadList:
         path.write_bytes(b"x" * (ll.FILE_BYTES_LIMIT + 1))
         with pytest.raises(ValueError, match="too large"):
             ll.read_list(path)
+
+    def test_a_nul_byte_in_the_file_is_refused(self, tmp_path: Path) -> None:
+        # Written as bytes: older Pythons cannot write, or read, a NUL
+        # through the csv module, and newer ones can. Either way it is
+        # refused, as a bad cell or as an unreadable file.
+        path = _write(tmp_path / "list.csv", [_line(1), _line(2)])
+        path.write_bytes(path.read_bytes().replace(b"m2@", b"m\x002@"))
+        with pytest.raises(ValueError) as raised:
+            ll.read_list(path)
+        assert "\x00" not in str(raised.value)
 
     def test_a_pipe_named_like_a_csv_does_not_hang(self, tmp_path: Path) -> None:
         import os
