@@ -328,6 +328,12 @@ Returns each account's id (UUID), display name, email addresses,
 account type, and enabled state. Account ids are stable across name
 changes; prefer them over names for identifying accounts.
 
+Also returns ``server_build``: the server's version, the commit it was
+started from, the commit now on disk, and ``restart_needed`` (true when
+they differ, null when either is unknown). Check it before relying on a
+recently added tool or argument. It compares commits, so it does not
+notice uncommitted edits.
+
 Returns:
     Dictionary containing the accounts list.
 
@@ -425,7 +431,7 @@ you preview each range in turn.
 - `subject_pattern` (string, optional): A regular expression applied to each subject from its start (begin it with ``.*?`` to match further in); its named groups become tokens. A group named ``date`` feeds {subject_date}. A message whose subject does not match is not exported and not guessed at. Keep it simple: lookarounds, backreferences, a repeat inside a repeat, and more than two open-ended repeats (``.*``, ``.+``) are refused.
 - `subject_date_format` (string, optional): Layout of the ``date`` group, for example "%d%b%y" for 04May26.
 - `if_exists` (string, optional) (default: 'skip'): What to do when a different file is already at the target name: "skip" (default; reported as a name collision), "suffix" (save as "name (2).ext") or "overwrite". A file with identical content is never written twice, whatever this is.
-- `manifest_only` (boolean, optional) (default: False): List the matching messages in the manifest and save no files. The commit writes rows with status "listed" from the headers the preview already read (message id, subject, received date, sender, to, cc) and downloads no message, so thousands of messages take one or two commit calls. The naming options and if_exists do not apply.
+- `manifest_only` (boolean, optional) (default: False): List the matching messages in the manifest and save no files. The commit writes rows with status "listed" from the headers the preview already read (message id, subject, received date, sent date, sender, to, cc, message size) and downloads no message, so thousands of messages take one or two commit calls. The naming options and if_exists do not apply. Runs into one folder append to one manifest, each row naming its account and mailbox, so one folder can inventory many mailboxes; keep an inventory and a real export in separate folders.
 - `recipient_contains` (string, optional): Only messages with this text in To or Cc (for mail where someone is a recipient, not the sender). Use a full address on iCloud.
 
 ### preview_move_by_query

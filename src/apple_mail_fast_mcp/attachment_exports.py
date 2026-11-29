@@ -39,6 +39,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import string
 import tempfile
 import threading
@@ -136,8 +137,12 @@ MANIFEST_FIELDS = (
     "exported_at", "account", "mailbox", "uidvalidity", "uid", "message_id",
     "subject", "date_received", "sender", "to", "cc", "attachment_index",
     "attachment_name", "saved_path", "size", "sha256", "status", "note",
-    "export_key",
+    "export_key", "date_sent",
 )
+_PREVIOUS_FIELDS = MANIFEST_FIELDS[:-1]
+"""The header before ``date_sent`` was added. A manifest that has it is read
+as it is, and brought up to the current header before anything is appended:
+its rows are simply one cell short, which reads as an empty ``date_sent``."""
 
 _FORMULA_LEADS = ("=", "+", "-", "@", "\t", "\r")
 """A spreadsheet runs a cell that begins with one of these as a formula."""
@@ -793,7 +798,7 @@ def _latest_rows(
     latest: dict[tuple[str, str], tuple[str, list[dict[str, str]]]] = {}
     with path.open(newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        if tuple(reader.fieldnames or ()) != MANIFEST_FIELDS:
+        if tuple(reader.fieldnames or ()) not in (MANIFEST_FIELDS, _PREVIOUS_FIELDS):
             return None
         for row in reader:
             message_id = _csv_uncell(row.get("message_id")).strip()
@@ -909,6 +914,8 @@ def _envelope_fields(data: dict[bytes, Any]) -> dict[str, Any]:
         "received_at": received if isinstance(received, datetime) else None,
         "received": date_windows.local_naive(received),
         "sent": date_windows.local_naive(sent),
+        # The message's own Date header, as it was written: for the manifest.
+        "sent_at": sent if isinstance(sent, datetime) else None,
         "message_id": _text(
             _strip_brackets(_decode(getattr(envelope, "message_id", None)))
         ),
@@ -1181,6 +1188,36 @@ def _preview(
     return result
 
 
+_DUPLICATE_OUTCOMES = {
+    "skip": (
+        "only the first of each is saved and the rest are skipped as "
+        "name_collision"
+    ),
+    "overwrite": "each one replaces the one before it and only the last is kept",
+    "suffix": 'the later ones are saved under a numbered name such as "name (2)"',
+}
+
+
+def _duplicate_hint(count: int, if_exists: str, uses_name: bool) -> str:
+    """What sharing a path will do under ``if_exists``, and how to avoid it.
+
+    The bare count was read as noise in the field. When the name includes
+    the attachment's own name the count is only what could clash: the real
+    names are not known until download.
+    """
+    shared = (
+        f"{count} messages would share a path with another message if "
+        "their attachments have the same name"
+        if uses_name
+        else f"{count} messages render to a path that another message also gets"
+    )
+    hint = f"{shared}. With if_exists=\"{if_exists}\", {_DUPLICATE_OUTCOMES[if_exists]}."
+    fix = "To give each message its own path, add {uid} or {subject} to filename_template"
+    if if_exists != "suffix":
+        fix += ', or pass if_exists="suffix"'
+    return f"{hint} {fix}."
+
+
 def _plan_export(
     result: dict[str, Any],
     uids: list[int],
@@ -1227,9 +1264,10 @@ def _plan_export(
             "attachment's own name"
         )
     else:
-        result["duplicate_target_paths"] = sum(
-            n for n in plan.targets.values() if n > 1
-        )
+        duplicates = sum(n for n in plan.targets.values() if n > 1)
+        result["duplicate_target_paths"] = duplicates
+        if duplicates:
+            result["duplicate_hint"] = _duplicate_hint(duplicates, if_exists, uses_name)
     if uses_name:
         result["sample_note"] = (
             "NAME.EXT stands for each attachment's own name, which is not "
@@ -1473,7 +1511,14 @@ def _message_columns(fields: dict[str, Any]) -> dict[str, Any]:
         # In UTC, so the same moment is the same text whichever offset the
         # server happens to report it in: a rerun matches rows by this.
         when = when.astimezone(timezone.utc)
+    sent = fields.get("sent_at")
+    if sent is not None and sent.tzinfo is not None:
+        sent = sent.astimezone(timezone.utc)
     return {
+        # The Date header, chosen by the sender, in UTC when it named a
+        # zone. With the size it makes two messages that only share a
+        # Message-ID tell apart.
+        "date_sent": sent.isoformat() if sent else "",
         "message_id": fields["message_id"],
         "subject": fields["subject"],
         "sender": fields["sender"],
@@ -1512,22 +1557,69 @@ def _refuse_own_file(root: Path, target: Path) -> None:
             raise OSError(f"{target.name!r} is a file the export keeps for itself")
 
 
+_HEADER_BYTES = 4096
+"""More than any header this module has written; bounds the first read."""
+
+
+def _upgrade_manifest(directory: Path, rows: Any) -> None:
+    """Rewrite a manifest under the current header, keeping its rows.
+
+    ``rows`` is the open manifest, positioned just past its header line.
+    The new file is written beside it and swapped in whole, so a reader or
+    a crash sees the old manifest or the new one, never part of each. The
+    rows are copied as bytes: nothing in them is parsed or rewritten.
+    """
+    mode = os.fstat(rows.fileno()).st_mode & 0o777
+    descriptor, name = tempfile.mkstemp(
+        dir=directory, prefix=".export-", suffix=".tmp"
+    )
+    temp = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as out:
+            out.write((",".join(MANIFEST_FIELDS) + "\r\n").encode("ascii"))
+            shutil.copyfileobj(rows, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(temp, mode)
+        os.replace(temp, directory / MANIFEST_NAME)
+    finally:
+        with contextlib.suppress(OSError):
+            temp.unlink()  # gone already when the swap succeeded
+
+
 def _require_own_manifest(directory: Path) -> None:
-    """Refuse, before anything is written, a manifest this module did not write."""
+    """Refuse, before anything is written, a manifest this module did not
+    write, and bring one with the previous header up to the current one.
+
+    Called with the directory's lock held, so no other export is appending
+    while the file is swapped.
+    """
     path = directory / MANIFEST_NAME
     if not os.path.lexists(path):
         return
     descriptor = _open_inside(directory, MANIFEST_NAME, os.O_RDONLY)
     try:
-        with os.fdopen(descriptor, "r", newline="", encoding="utf-8",
-                       errors="replace") as handle:
-            first = handle.readline()
-            header = next(csv.reader([first]), []) if first else list(MANIFEST_FIELDS)
+        with os.fdopen(descriptor, "rb") as handle:
+            first = handle.readline(_HEADER_BYTES).decode("utf-8", errors="replace")
+            try:
+                header = (
+                    tuple(next(csv.reader([first]), [])) if first else MANIFEST_FIELDS
+                )
+            except csv.Error:
+                header = ()  # not a header this module wrote
+            if header == _PREVIOUS_FIELDS:
+                try:
+                    _upgrade_manifest(directory, handle)
+                except OSError as exc:
+                    raise ExportDirectoryError(
+                        "could not bring the manifest up to the current "
+                        f"columns: {exc.strerror or exc}; it is unchanged"
+                    ) from exc
     except OSError as exc:
         raise ExportDirectoryError(
             f"could not read the manifest: {exc.strerror or exc}"
         ) from exc
-    if tuple(header) != MANIFEST_FIELDS:
+    if header not in (MANIFEST_FIELDS, _PREVIOUS_FIELDS):
         raise ExportDirectoryError(
             f"{MANIFEST_NAME} in the save directory is not a manifest this "
             f"tool wrote; move it aside and try again"
@@ -1801,7 +1893,11 @@ def _run_listing(
             if progress.done and clock() - started >= time_budget:
                 break
             chunk = entry.remaining[:LISTING_CHUNK]
-            unread = [u for u in chunk if u not in entry.fields]
+            # Also a message whose size the server did not give the preview.
+            unread = [
+                u for u in chunk
+                if u not in entry.fields or not entry.sizes.get(u)
+            ]
             if unread:
                 _read_envelopes(connector, entry, unread)
             rows: list[dict[str, Any]] = []
@@ -1821,7 +1917,12 @@ def _run_listing(
                                  "note": "gone since the preview"})
                 else:
                     progress.counts["listed"] += 1
-                    rows.append({**row, **_message_columns(fields), "status": "listed"})
+                    # For a listed row the size is the whole message's, as
+                    # the server reports it. Unknown stays empty, not zero.
+                    rows.append({
+                        **row, **_message_columns(fields), "status": "listed",
+                        "size": entry.sizes.get(uid) or "",
+                    })
             _append_manifest(entry.save_directory, rows)
             entry.remaining = entry.remaining[len(chunk):]
             progress.done += len(chunk)
@@ -1844,11 +1945,14 @@ def _read_envelopes(connector: _Connector, entry: ExportEntry, uids: list[int]) 
             )
         for start in range(0, len(uids), FETCH_CHUNK):
             chunk = uids[start:start + FETCH_CHUNK]
-            fetched = client.fetch(chunk, ["ENVELOPE", "INTERNALDATE"])
+            fetched = client.fetch(chunk, ["ENVELOPE", "INTERNALDATE", "RFC822.SIZE"])
             for uid in chunk:
                 data = fetched.get(uid)
                 if data and data.get(b"ENVELOPE") is not None:
                     entry.fields[uid] = _envelope_fields(data)
+                    size = data.get(b"RFC822.SIZE")
+                    if isinstance(size, int) and size > 0:
+                        entry.sizes[uid] = size
 
 
 def _note_fetch_failure(entry: ExportEntry, uid: int, progress: _Progress) -> None:

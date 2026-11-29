@@ -145,6 +145,24 @@ date ranges, reported dates, day counts and the manifest's `date_received`
 all use that one clock. Only the `{received}` / `{sent}` file-name tokens
 stay in local time.
 
+From the retest (2026-11-28). Every manifest row gains `date_sent` (the
+message's own Date header), and a `listed` row's `size` is the message's
+size: Message-ID, sender and subject are all the sender's choice, so a match
+across two accounts needs facts that are harder to get by accident. The new
+column is last, and a manifest with the previous header is upgraded in place
+at the next commit (header line only, written beside and swapped in under the
+directory lock) rather than refused, as happened when `to` / `cc` were added.
+A missing IMAP password is reported with `setup_command`, built in
+`server.py` beside `_query_move_error`; `list_accounts` deliberately does
+**not** probe the Keychain for readiness, which would cost a subprocess per
+account on the first call of every session and can hang on a Keychain
+dialog. What `list_accounts` does gain is `server_build`
+(`build_info.py`): the checkout's commit at start and now, read from plain
+files with no `git` subprocess, and whether they differ. That is the one
+additive field the fork puts on an upstream tool's response; the version
+number alone cannot tell a caller whether a restart is needed, because it
+does not change between fork merges.
+
 Why it is fork-local rather than proposed upstream first (ADR-2): it was
 needed now for a one-off backlog, and it builds on `query_moves.py`, which is
 itself not upstream yet. It is a candidate to propose together with that.

@@ -128,7 +128,7 @@ class TestManifestOnly:
         out = _commit(conn, store, preview["preview_id"])
         assert out["listed"] == 3
         assert _body_fetches(conn) == []
-        assert ([2], ["ENVELOPE", "INTERNALDATE"]) in conn.client.fetches
+        assert ([2], ["ENVELOPE", "INTERNALDATE", "RFC822.SIZE"]) in conn.client.fetches
         assert len({r["message_id"] for r in _manifest(tmp_path)}) == 3
 
     def test_max_count_still_guards(self, tmp_path: Path) -> None:
