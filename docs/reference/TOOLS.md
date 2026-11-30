@@ -985,6 +985,9 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
     "subject_differs": 0, "thread_has_other_messages": 162
   },
   "samples": {"copy_missing": [{"uid": 4411, "message_id": "abc@example.org"}]},
+  "left_out_uids": {"copy_missing": [4411, 4502, 5120], "size_smaller": [88, 91], "thread_has_other_messages": [12, 13]},
+  "thread_held_back": {"by_listed_row_that_failed": [12], "by_message_not_in_list": [13]},
+  "body_differences": [],
   "rows_not_reached": 0,
   "threads_checked": 388,
   "size_difference": {"pairs": 804, "copy_smaller": 61, "largest_shortfall_bytes": 2210, "median_bytes": -412},
@@ -996,6 +999,9 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
 ```
 
 - `left_out` counts rows by the first check they failed; `samples` gives up to three uid and Message-ID pairs per reason. A large count under one reason usually means the list was built wrongly, not that the mail differs. `stale` covers a Gmail message that is gone, is another message, or belongs to a rebuilt mailbox.
+- `left_out_uids` lists the Gmail uid of **every** row left out, by reason (reasons with no rows are absent). It also lists the rows behind `labelled_but_copy_missing` and `labelled_but_thread_has_other_messages`.
+- `thread_held_back` says why each `thread_has_other_messages` row was held: `by_listed_row_that_failed` (another row of the list in the same thread failed its own check, so fixing that copy frees the thread) or `by_message_not_in_list` (the thread holds a message that is not a checked row of the list, such as one of the owner's own replies or mail outside the listed mailbox, so the list has to grow). A row can be in both.
+- `body_differences` shows, for up to 20 rows refused as `body_differs`, the type and size of each body part on both sides (`gmail_parts`, `copy_parts`, up to 30 parts each, with the full counts). Part names come from the messages and are cut down to plain media-type characters.
 - `rows_not_reached`: time ran out (about 20 seconds) before these were checked, or they share a thread with such a row. They are **not** known to lack a copy. Commit what is held and preview the same file again (the labelled rows then count as `already_labelled`, and still count as checked members of their threads), or split the file thread by thread.
 - `already_labelled` rows are still checked, copy and thread both. `labelled_but_copy_missing` counts labelled messages whose copy no longer checks out; `labelled_but_thread_has_other_messages` counts labelled messages whose thread now holds a message that is not a checked row (a reply that arrived after labelling, for one). Tell the user about either before they delete anything.
 - `size_difference` shows how the two servers' sizes compared across the checked pairs (Gmail size minus copy size).

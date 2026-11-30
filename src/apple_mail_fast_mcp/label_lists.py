@@ -94,6 +94,13 @@ MESSAGE_ID_LIMIT = 998
 NAME_LIMIT = 255
 RETRY_AFTER_SECONDS = 60
 SAMPLE_LIMIT = 3
+# How much of two differing bodies a preview shows: enough to see why they
+# differ, bounded because part names come from the messages themselves.
+BODY_DIFFERENCE_LIMIT = 20
+PART_LIMIT = 30
+PART_NAME_LIMIT = 40
+_HELD_BY_ROW = "by_listed_row_that_failed"
+_HELD_BY_STRANGER = "by_message_not_in_list"
 
 SIZE_SLACK_BYTES = 4096
 SIZE_SLACK_SHARE = 0.10
@@ -398,6 +405,9 @@ def _size_ok(gmail_size: int, copy_size: int) -> bool:
     return copy_size >= gmail_size - min(slack, gmail_size // 2)
 
 
+_Parts = list[tuple[str, str, int]]
+
+
 def _body_parts(structure: Any, depth: int = 0) -> list[tuple[str, str, int]] | None:
     """Each leaf part's type and size, in order; None if it cannot be read.
 
@@ -454,6 +464,10 @@ class _Work:
     gaps: list[int] = field(default_factory=list)  # Gmail size minus copy size
     threads_checked: int = 0
     gmail_complete: bool = True
+    # By line: the two bodies of a row refused as body_differs (Gmail's,
+    # then the copy's), and what held back a row whose thread did not qualify.
+    bodies: dict[int, tuple[_Parts, _Parts]] = field(default_factory=dict)
+    held: dict[int, set[str]] = field(default_factory=dict)
 
     def unsettled(self) -> list[Row]:
         return [r for r in self.rows if r.line not in self.status]
@@ -537,7 +551,10 @@ def _compare(seen: _Seen, data: dict[bytes, Any], row: Row, work: _Work) -> str:
     body = _body_parts(data.get(b"BODYSTRUCTURE"))
     if body is None or seen.body is None:
         return "body_unknown"
-    return _OK if body == seen.body else "body_differs"
+    if body == seen.body:
+        return _OK
+    work.bodies[row.line] = (seen.body, body)
+    return "body_differs"
 
 
 def _folders(client: Any) -> dict[str, tuple[set[bytes], str]]:
@@ -728,13 +745,16 @@ def _check_threads(
             thread: {work.seen[r.line].gm_id for r in by_thread[thread]}
             for thread in batch
         }
+        causes: dict[int, set[str]] = {}
         verdicts = _thread_verdicts(
-            client, batch, row_status, expected, work.gmail_complete
+            client, batch, row_status, expected, work.gmail_complete, causes
         )
         for thread in batch:
             work.threads_checked += 1
             if verdicts[thread] != _OK:
                 _settle(work, by_thread[thread], verdicts[thread])
+                for row in by_thread[thread]:
+                    work.held[row.line] = causes.get(thread, set())
 
 
 def _thread_verdicts(
@@ -743,7 +763,15 @@ def _thread_verdicts(
     row_status: dict[int, str],
     expected: dict[int, set[int | None]],
     gmail_complete: bool,
+    causes: dict[int, set[str]],
 ) -> dict[int, str]:
+    """Each thread's verdict; ``causes`` is filled with what held one back.
+
+    A thread is held back by a listed row that failed its own check, by a
+    message that is not a checked row of the list at all (a reply of the
+    owner's, mail outside the listed mailbox), or by both. The caller needs
+    to know which: the first is fixed by the copy, the second by the list.
+    """
     other = "thread_has_other_messages"
     uids = sorted(int(u) for u in client.search(_thread_criteria(batch)))
     verdicts: dict[int, str] = {}
@@ -767,11 +795,15 @@ def _thread_verdicts(
                 verdicts.setdefault(thread, _NOT_REACHED)
             else:
                 verdicts[thread] = other
+                causes.setdefault(thread, set()).add(
+                    _HELD_BY_STRANGER if status is None else _HELD_BY_ROW
+                )
     for thread in batch:
         if not expected[thread] <= members.get(thread, set()):
             # All Mail did not show even the rows themselves, so it cannot
             # be showing the whole thread.
             verdicts[thread] = other
+            causes.setdefault(thread, set()).add(_HELD_BY_STRANGER)
         else:
             verdicts.setdefault(thread, _OK)
     return verdicts
@@ -781,6 +813,23 @@ def _sample(row: Row) -> dict[str, Any]:
     return {"uid": row.uid, "message_id": row.message_id}
 
 
+def _plain_token(name: str) -> str:
+    """A part's type as a short plain word.
+
+    The name comes from the message, so it is somebody else's text: only the
+    characters a media type may hold are kept, and only so many of them.
+    """
+    kept = "".join(c for c in name if c.isascii() and (c.isalnum() or c in ".+-"))
+    return kept[:PART_NAME_LIMIT]
+
+
+def _shown_parts(parts: _Parts) -> list[list[Any]]:
+    return [
+        [_plain_token(kind), _plain_token(sub), size]
+        for kind, sub, size in parts[:PART_LIMIT]
+    ]
+
+
 def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
     left_out: Counter[str] = Counter()
     samples: dict[str, list[dict[str, Any]]] = {}
@@ -788,10 +837,26 @@ def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
     labelled: Counter[str] = Counter()
     not_reached = 0
 
+    uids: dict[str, list[int]] = {}
+    held: dict[str, list[int]] = {_HELD_BY_ROW: [], _HELD_BY_STRANGER: []}
+    bodies: list[dict[str, Any]] = []
+
     def note(reason: str, row: Row) -> None:
         bucket = samples.setdefault(reason, [])
         if len(bucket) < SAMPLE_LIMIT:
             bucket.append(_sample(row))
+        uids.setdefault(reason, []).append(row.uid)
+        for cause in work.held.get(row.line, ()):
+            held[cause].append(row.uid)
+        pair = work.bodies.get(row.line)
+        if pair is not None and len(bodies) < BODY_DIFFERENCE_LIMIT:
+            bodies.append({
+                "uid": row.uid,
+                "gmail_parts": _shown_parts(pair[0]),
+                "copy_parts": _shown_parts(pair[1]),
+                "gmail_part_count": len(pair[0]),
+                "copy_part_count": len(pair[1]),
+            })
 
     for row in work.rows:
         status = work.status.get(row.line, _NOT_REACHED)
@@ -822,6 +887,9 @@ def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
         "labelled_but_thread_has_other_messages": labelled["thread"],
         "left_out": {reason: left_out[reason] for reason in _REASONS},
         "samples": samples,
+        "left_out_uids": {reason: sorted(found) for reason, found in uids.items()},
+        "thread_held_back": {cause: sorted(found) for cause, found in held.items()},
+        "body_differences": bodies,
         "rows_not_reached": not_reached,
         "threads_checked": work.threads_checked,
         "label": label,
