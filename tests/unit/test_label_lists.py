@@ -578,6 +578,23 @@ class TestThreads:
     ) -> None:
         world.pair(1)
         del world.gmail.folders[ALL_MAIL]
+        with pytest.raises(qm.QueryMoveUnsupportedError) as raised:
+            world.preview()
+        # Said before anything is read: nothing was fetched from either
+        # account, and the other account was never opened.
+        assert world.gmail.fetches == []
+        assert world.icloud.selected == []
+        assert world.asked == []
+        message = str(raised.value)
+        assert "Show in IMAP" in message and "All Mail" in message
+        # What turning it on costs, and that it can be turned off again.
+        assert "Mail" in message and "turn it off" in message
+
+    def test_all_mail_is_needed_even_when_no_row_would_pass(self, world: World) -> None:
+        # One answer, whatever the rows: a list that fails for other reasons
+        # must not hide the missing prerequisite until a later run.
+        world.pair(1, mailbox="_To Delete")
+        del world.gmail.folders[ALL_MAIL]
         with pytest.raises(qm.QueryMoveUnsupportedError):
             world.preview()
 

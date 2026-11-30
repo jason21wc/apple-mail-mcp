@@ -928,6 +928,14 @@ So a message with a failed attachment is tried again, deleting a file exports it
 
 Check a list of Gmail messages that each have a copy in another account, before adding a label to them. Changes nothing. Fork-local, Gmail accounts only.
 
+**Before the first call (prerequisites):**
+
+- IMAP is set up for the Gmail account **and** for every account named in `copy_account` (`setup-imap`; an `imap_required` answer names the account that lacks a password).
+- **Gmail shows its All Mail folder over IMAP.** In Gmail's settings, under Labels, "Show in IMAP" must be ticked for All Mail. All Mail is the only folder that holds every message of a thread whatever its labels (a reply in Sent, an archived message with none), so it is the only place a whole thread can be checked; there is no way to read a whole thread over IMAP without it. The tool asks for it before reading any message and answers `unsupported_account` if it is missing.
+  - **The cost:** while it is on, the Mail app also downloads All Mail, which is a second copy of the whole account. It can be turned off again when the labelling is finished, and Mail then drops that copy.
+  - After changing it, quit and reopen Mail, as for any change to which labels show in IMAP.
+- The label already exists in Gmail.
+
 Use it with `commit_add_label` to mark Gmail messages that are duplicated elsewhere, so the user can review and delete them in Gmail. The pair only ever **adds one label**: nothing is moved, unlabelled, flagged or deleted by either tool.
 
 **Parameters:**
@@ -1006,7 +1014,7 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
 
 - `validation_error`: the list file (path, type, size, columns, a bad cell, too many rows, no rows), or a refused label
 - `not_found`: the label does not exist in the account
-- `unsupported_account`: not a Gmail account, or Gmail does not show its All Mail folder over IMAP (needed for the thread check)
+- `unsupported_account`: not a Gmail account, or Gmail does not show its All Mail folder over IMAP (see the prerequisites above). It is reported before any message is read
 - `imap_required`: IMAP is not set up for one of the accounts; `setup_command` names the account that lacks a password
 - `account_not_found`: an account named in the call or in the file does not exist
 - `imap_error`: a read failed, or the server's answer left out something that was asked for. Neither is ever counted as "no copy" or as "checked": the preview fails and holds nothing
