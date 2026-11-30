@@ -960,7 +960,10 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
 2. The copy's mailbox is one the server lists under exactly that name (a near match in spelling or letter case is not accepted), it has the row's UIDVALIDITY, and a message is still at that UID and is not marked deleted.
 3. The two are the same message:
    - Message-ID, sender address, subject and `Date:` header agree (a message with no readable `Date:` does not pass);
-   - the body is made of the same parts with the same sizes on both servers (read from each server's BODYSTRUCTURE, with no download). This is what shows a copy that lost an attachment or was cut short, because the other checks all come from the headers;
+   - the body is the same on both servers. This is what shows a copy that lost an attachment or was cut short, because the other checks all come from the headers. It is decided in this order:
+     - the same kinds of parts in the same places, each the same size (read from each server's BODYSTRUCTURE, with no download): the same. Parts of equal size are **not** read, so this path does not prove the content is equal;
+     - a different number of parts, different kinds, or the same parts arranged differently: `body_differs`;
+     - the same kinds in the same places but one or more sizes differ: those parts are read from both servers (`BODY.PEEK`, so nothing is marked read) and compared after the transfer encoding is undone. Two servers can hold one message encoded differently. Attachments, images and any text part that is a file must match byte for byte. The text of the message itself (an inline `text/plain` or `text/html` part) must be declared in the same character set on both sides and may differ only in line endings, spaces and tabs at the end of a line, and empty lines at the very end. Base64 and quoted-printable are read strictly. A part of the wrong length, malformed, or in an unknown encoding gives `body_unknown`. A part over 2 MB is not read and gives `body_too_large`: it was not compared, so judge that pair by hand. A part the server did not send at all is not a verdict: the row counts under `rows_not_reached` and is asked for again next time;
    - the copy is not materially smaller overall: it may be smaller by 4 KB or 10%, whichever is more, but never by more than half, since each server adds its own headers. A larger copy passes.
 4. The copy is in a different account (compared by server and login, not by name) and not in a trash, junk or "to delete" mailbox, judged on every part of the mailbox path (split on `/` and on the server's own separator) and on the server's own trash and junk flags.
 5. **Whole threads only.** Every message in the Gmail thread, looked up across All Mail, is itself a row of this list that passed checks 1 to 4 in this run. Gmail deletes by conversation, so a thread holding a reply the user sent (which has no copy) is left out whole. Two consequences:
@@ -979,7 +982,7 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
   "labelled_but_copy_missing": 0,
   "labelled_but_thread_has_other_messages": 0,
   "left_out": {
-    "stale": 0, "body_differs": 0, "body_unknown": 0, "copy_in_trash": 3,
+    "stale": 0, "body_differs": 0, "body_too_large": 0, "body_unknown": 0, "copy_in_trash": 3,
     "copy_missing": 5, "copy_same_account": 0, "date_differs": 0,
     "sender_differs": 0, "size_smaller": 2, "size_unknown": 0,
     "subject_differs": 0, "thread_has_other_messages": 162
@@ -988,6 +991,8 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
   "left_out_uids": {"copy_missing": [4411, 4502, 5120], "size_smaller": [88, 91], "thread_has_other_messages": [12, 13]},
   "thread_held_back": {"by_listed_row_that_failed": [12], "by_message_not_in_list": [13]},
   "body_differences": [],
+  "content_checked": 41,
+  "content_matched_uids": [1107, 1108, 2290],
   "rows_not_reached": 0,
   "threads_checked": 388,
   "size_difference": {"pairs": 804, "copy_smaller": 61, "largest_shortfall_bytes": 2210, "median_bytes": -412},
@@ -1001,7 +1006,8 @@ It must be a regular `.csv` file given by its full path, not a link and not reac
 - `left_out` counts rows by the first check they failed; `samples` gives up to three uid and Message-ID pairs per reason. A large count under one reason usually means the list was built wrongly, not that the mail differs. `stale` covers a Gmail message that is gone, is another message, or belongs to a rebuilt mailbox.
 - `left_out_uids` lists the Gmail uid of **every** row left out, by reason (reasons with no rows are absent). It also lists the rows behind `labelled_but_copy_missing` and `labelled_but_thread_has_other_messages`.
 - `thread_held_back` says why each `thread_has_other_messages` row was held: `by_listed_row_that_failed` (another row of the list in the same thread failed its own check, so fixing that copy frees the thread) or `by_message_not_in_list` (the thread holds a message that is not a checked row of the list, such as one of the owner's own replies or mail outside the listed mailbox, so the list has to grow). A row can be in both.
-- `body_differences` shows, for up to 20 rows refused as `body_differs`, the type and size of each body part on both sides (`gmail_parts`, `copy_parts`, up to 30 parts each, with the full counts). Part names come from the messages and are cut down to plain media-type characters.
+- `body_differences` shows, for up to 20 rows refused as `body_differs` or `body_unknown`, each body part on both sides as type, subtype, size, transfer encoding and character set (`gmail_parts`, `copy_parts`, up to 30 parts each, with the full counts). These names come from the messages and are cut down to plain media-type characters.
+- `content_checked` is how many rows needed their parts read. `content_matched_uids` lists the Gmail uid of every row whose copy passed **only** because the parts were read and found the same. Those are the rows to spot-check by eye before deleting. Reading parts is the slow step: when time runs out the rest are `rows_not_reached`, and running the same preview again carries on from there, because what reading a pair showed (the same, or not) is remembered until the server restarts.
 - `rows_not_reached`: time ran out (about 20 seconds) before these were checked, or they share a thread with such a row. They are **not** known to lack a copy. Commit what is held and preview the same file again (the labelled rows then count as `already_labelled`, and still count as checked members of their threads), or split the file thread by thread.
 - `already_labelled` rows are still checked, copy and thread both. `labelled_but_copy_missing` counts labelled messages whose copy no longer checks out; `labelled_but_thread_has_other_messages` counts labelled messages whose thread now holds a message that is not a checked row (a reply that arrived after labelling, for one). Tell the user about either before they delete anything.
 - `size_difference` shows how the two servers' sizes compared across the checked pairs (Gmail size minus copy size).

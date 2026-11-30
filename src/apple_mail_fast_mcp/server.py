@@ -2653,8 +2653,11 @@ async def preview_add_label(
     - the copy is still there, in a different account, and not in a trash,
       junk or "to delete" mailbox;
     - the two are the same message: Message-ID, sender, subject and Date
-      header agree, the body has the same parts of the same sizes, and the
-      copy is not materially smaller;
+      header agree, the body is the same, and the copy is not materially
+      smaller. "The same body" means the same kinds of parts in the same
+      places and of the same sizes; where only sizes differ, those parts
+      are read from both servers and must hold the same content (text may
+      differ only in line endings and trailing blanks);
     - every message in the Gmail thread is also a row of this list that
       passed those checks in this run. Gmail deletes by conversation, so a
       thread holding, say, a reply the user sent (which has no copy) is left
@@ -2684,13 +2687,18 @@ async def preview_add_label(
         by reason: ``stale``, ``copy_missing``, ``copy_in_trash``,
         ``copy_same_account``, ``sender_differs``, ``subject_differs``,
         ``date_differs``, ``size_smaller``, ``size_unknown``,
-        ``body_differs``, ``body_unknown``, ``thread_has_other_messages``);
+        ``body_differs``, ``body_too_large`` (a part over 2 MB was not
+        read, so not compared), ``body_unknown``,
+        ``thread_has_other_messages``);
         ``samples`` (up to three uid/Message-ID pairs per reason);
         ``left_out_uids`` (the uid of every row left out, by reason);
         ``thread_held_back`` (for rows held back with their thread, whether
         another listed row failed or the thread holds a message that is
-        not in the list); ``body_differences`` (both sides' part types
-        and sizes for up to 20 ``body_differs`` rows);
+        not in the list); ``body_differences`` (both sides' part types,
+        sizes, encodings and character sets for up to 20 refused rows);
+        ``content_matched_uids`` (rows that passed only because their
+        parts were read and found the same: the ones to spot-check before
+        deleting) and ``content_checked``;
         ``rows_not_reached`` (time ran out before these were checked: run
         the preview again after committing, or split the file; they are
         NOT known to lack a copy); ``threads_checked``;

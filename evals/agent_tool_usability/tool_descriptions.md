@@ -453,8 +453,11 @@ a row is kept only when all of this holds:
 - the copy is still there, in a different account, and not in a trash,
   junk or "to delete" mailbox;
 - the two are the same message: Message-ID, sender, subject and Date
-  header agree, the body has the same parts of the same sizes, and the
-  copy is not materially smaller;
+  header agree, the body is the same, and the copy is not materially
+  smaller. "The same body" means the same kinds of parts in the same
+  places and of the same sizes; where only sizes differ, those parts
+  are read from both servers and must hold the same content (text may
+  differ only in line endings and trailing blanks);
 - every message in the Gmail thread is also a row of this list that
   passed those checks in this run. Gmail deletes by conversation, so a
   thread holding, say, a reply the user sent (which has no copy) is left
