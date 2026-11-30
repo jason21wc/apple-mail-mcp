@@ -2686,6 +2686,11 @@ async def preview_add_label(
         ``date_differs``, ``size_smaller``, ``size_unknown``,
         ``body_differs``, ``body_unknown``, ``thread_has_other_messages``);
         ``samples`` (up to three uid/Message-ID pairs per reason);
+        ``left_out_uids`` (the uid of every row left out, by reason);
+        ``thread_held_back`` (for rows held back with their thread, whether
+        another listed row failed or the thread holds a message that is
+        not in the list); ``body_differences`` (both sides' part types
+        and sizes for up to 20 ``body_differs`` rows);
         ``rows_not_reached`` (time ran out before these were checked: run
         the preview again after committing, or split the file; they are
         NOT known to lack a copy); ``threads_checked``;
