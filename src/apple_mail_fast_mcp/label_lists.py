@@ -12,16 +12,18 @@ anything is held for labelling, every row is checked against both servers:
 * the copy still exists where the row says, in a mailbox that is not a
   trash, and in a different account;
 * the two are the same message: Message-ID, sender, subject and Date header
-  agree, the body has the same parts of the same sizes (which is what shows
-  a truncated copy, since the rest all comes from the headers), and the
-  copy is not materially smaller;
+  agree, the body is the same (which is what shows a truncated copy, since
+  the rest all comes from the headers), and the copy is not materially
+  smaller. The body is the same when it has the same kinds of parts in the
+  same places and of the same sizes; where only sizes differ, those parts
+  are read from both servers and must hold the same content;
 * every message in the Gmail thread is a row that passed those checks in
   this run. Gmail deletes by conversation, so labelling part of a thread
   would mark for deletion mail that has no copy. Carrying the label already
   is not enough to qualify.
 
-What this cannot prove: it compares headers and sizes, not message text, so
-a deliberately planted look-alike in the other account would pass.
+What this cannot prove: parts of equal size are not read, so a deliberately
+planted look-alike of exactly the same sizes in the other account would pass.
 
 A row that was not checked is never treated as a row that failed: a lookup
 that errors is raised, and rows the time ran out for are reported as not
@@ -34,11 +36,15 @@ and no journal is needed. Undo is in Gmail: removing or deleting the label.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import contextlib
 import csv
 import io
 import json
 import os
+import quopri
+import re
 import secrets
 import stat
 import statistics
@@ -121,11 +127,25 @@ _TRASH_FLAGS = frozenset({b"\\trash", b"\\junk"})
 _COPY_REASONS = frozenset({
     "copy_missing", "copy_in_trash", "copy_same_account", "sender_differs",
     "subject_differs", "date_differs", "size_smaller", "size_unknown",
-    "body_differs", "body_unknown",
+    "body_differs", "body_too_large", "body_unknown",
 })
 _REASONS = ("stale", *sorted(_COPY_REASONS), "thread_has_other_messages")
 _OK = "ok"
 _NOT_REACHED = "not_reached"
+# Provisional, inside stage two only: the parts match in kind and place but
+# not in size, so what they hold has to be read. Never outlives the stage.
+_CONTENT = "needs_content_check"
+
+# A part bigger than this (as stored, encoded) is not read for comparison.
+PART_BYTES_LIMIT = 2 * 1024 * 1024
+MATCH_MEMORY_LIMIT = 100_000
+# Character sets in which a line break, a space and a tab are the same single
+# bytes as in ASCII, so line endings can be made uniform without decoding.
+_ASCII_BASED = ("us-ascii", "ascii", "utf-8", "utf8", "iso-8859-", "windows-125", "cp125")
+_PLAIN_ENCODINGS = frozenset({"", "7bit", "8bit", "binary"})
+_BAD_QUOTED_PRINTABLE = re.compile(rb"=(?![0-9A-Fa-f]{2}|[ \t]*\r?\n)")
+# Only the message text itself gets the line-ending allowances.
+_BODY_TEXT = frozenset({"plain", "html"})
 
 
 class _Connector(Protocol):
@@ -405,16 +425,56 @@ def _size_ok(gmail_size: int, copy_size: int) -> bool:
     return copy_size >= gmail_size - min(slack, gmail_size // 2)
 
 
-_Parts = list[tuple[str, str, int]]
+@dataclass(frozen=True)
+class _Leaf:
+    """One body part that is not itself a container."""
+
+    section: str  # its IMAP part number: "1", "2.1", ...
+    kind: str
+    sub: str
+    encoding: str
+    charset: str
+    size: int  # as stored, still encoded
+    attached: bool  # a file, not the text of the message itself
+
+    def shape(self) -> tuple[str, str, str]:
+        return (self.section, self.kind, self.sub)
 
 
-def _body_parts(structure: Any, depth: int = 0) -> list[tuple[str, str, int]] | None:
-    """Each leaf part's type and size, in order; None if it cannot be read.
+_Parts = list[_Leaf]
 
-    Two copies of one message have the same parts of the same sizes
-    whichever server holds them, because the body is stored as it arrived.
-    Unlike the total size, this is not blurred by the headers each server
-    adds, so it shows a copy that lost an attachment or was cut short.
+
+def _params(value: Any) -> dict[str, str]:
+    """A parameter list (name, value, name, value, ...) as a dict."""
+    if not isinstance(value, (tuple, list)):
+        return {}
+    return {
+        _lower(name).split("*")[0]: _lower(item)
+        for name, item in zip(value[0::2], value[1::2], strict=False)
+    }
+
+
+def _is_attached(structure: Any, params: dict[str, str]) -> bool:
+    if "name" in params:
+        return True
+    for item in structure[7:]:
+        if (isinstance(item, (tuple, list)) and item
+                and isinstance(item[0], (bytes, bytearray))
+                and _lower(item[0]) in ("attachment", "inline")):
+            named = len(item) > 1 and "filename" in _params(item[1])
+            return _lower(item[0]) == "attachment" or named
+    return False
+
+
+def _body_parts(structure: Any, section: str = "", depth: int = 0) -> _Parts | None:
+    """Each leaf part, in order, with its number; None if it cannot be read.
+
+    Two copies of one message have the same parts in the same places. When
+    they are also the same sizes the body is taken to be the same: unlike
+    the total size, that is not blurred by the headers each server adds, so
+    it shows a copy that lost an attachment or was cut short. When only the
+    sizes differ, the parts themselves are read (see ``_check_content``),
+    because two servers can hold the same text encoded differently.
     """
     if depth > 30 or not isinstance(structure, (tuple, list)) or not structure:
         return None
@@ -423,16 +483,121 @@ def _body_parts(structure: Any, depth: int = 0) -> list[tuple[str, str, int]] | 
         children = first if isinstance(first, list) else [
             item for item in structure if isinstance(item, (list, tuple))
         ]
-        found: list[tuple[str, str, int]] = []
-        for child in children:
-            parts = _body_parts(child, depth + 1)
+        found: _Parts = []
+        for number, child in enumerate(children, start=1):
+            parts = _body_parts(
+                child, f"{section}.{number}" if section else str(number), depth + 1
+            )
             if parts is None:
                 return None
             found.extend(parts)
         return found or None
     if len(structure) < 7 or not isinstance(structure[6], int):
         return None
-    return [(_lower(first), _lower(structure[1]), structure[6])]
+    params = _params(structure[2])
+    return [_Leaf(
+        section=section or "1",
+        kind=_lower(first),
+        sub=_lower(structure[1]),
+        encoding=_lower(structure[5]) if structure[5] is not None else "",
+        charset=params.get("charset", ""),
+        size=structure[6],
+        attached=_is_attached(structure, params),
+    )]
+
+
+def _decoded(raw: Any, leaf: _Leaf) -> bytes | None:
+    """The part's content with its transfer encoding undone, or None.
+
+    None means "cannot tell": the answer was not the whole part, or it is in
+    an encoding this does not read. Base64 is read strictly, so stray or
+    trailing data is an error and never something quietly dropped.
+    """
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != leaf.size:
+        return None
+    stored: bytes = bytes(raw)
+    if leaf.encoding in _PLAIN_ENCODINGS:
+        return stored
+    if leaf.encoding == "quoted-printable":
+        # The decoder forgives malformed input by dropping it, which could
+        # make two different texts decode alike. Anything but "=XX" or a
+        # soft line break after an equals sign is refused instead.
+        if _BAD_QUOTED_PRINTABLE.search(stored):
+            return None
+        return bytes(quopri.decodestring(stored))
+    if leaf.encoding == "base64":
+        try:
+            return base64.b64decode(
+                stored.replace(b"\r", b"").replace(b"\n", b""), validate=True
+            )
+        except (binascii.Error, ValueError):
+            return None
+    return None
+
+
+def _text_lines(content: bytes) -> bytes:
+    """Text with the three things a mail server may change taken out: the
+    kind of line ending, spaces and tabs at the end of a line, and empty
+    lines at the very end. Done on bytes, so nothing is decoded or guessed."""
+    lines = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+    lines = [line.rstrip(b" \t") for line in lines]
+    while lines and not lines[-1]:
+        lines.pop()
+    return b"\n".join(lines)
+
+
+def _same_content(ours: _Leaf, theirs: _Leaf, mine: Any, yours: Any) -> str:
+    one, other = _decoded(mine, ours), _decoded(yours, theirs)
+    if one is None or other is None:
+        return "body_unknown"
+    if one == other:
+        return _OK
+    body_text = (
+        ours.kind == "text" and ours.sub in _BODY_TEXT
+        and not ours.attached and not theirs.attached
+        and ours.charset == theirs.charset
+        and (not ours.charset or ours.charset.startswith(_ASCII_BASED))
+    )
+    if body_text and _text_lines(one) == _text_lines(other):
+        return _OK
+    return "body_differs"
+
+
+class ContentMemory:
+    """What reading two messages' parts showed, kept between previews.
+
+    A preview starts from its first row every time, and reading content is
+    the slow part, so without this a long list would read the same pairs on
+    every call and never get further (and a run of refused rows at the top
+    would use up every call). A message's content cannot change under the
+    same UIDVALIDITY and UID, so a verdict reached by reading both sides in
+    full stays true, whether it was "the same" or not. Only such verdicts
+    are kept: a read that got no answer is tried again. A pair that cannot
+    be named exactly (``key`` is None) is never kept. Bounded, in memory,
+    gone on restart.
+    """
+
+    def __init__(self, limit: int = MATCH_MEMORY_LIMIT) -> None:
+        self._limit = limit
+        self._seen: dict[Any, str] = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: Any) -> str | None:
+        if key is None:
+            return None
+        with self._lock:
+            return self._seen.get(key)
+
+    def put(self, key: Any, verdict: str) -> None:
+        if key is None:
+            return
+        with self._lock:
+            self._seen[key] = verdict
+            while len(self._seen) > self._limit:
+                del self._seen[next(iter(self._seen))]
+
+
+_MEMORY = ContentMemory()
 
 
 def _lower(value: Any) -> str:
@@ -450,7 +615,7 @@ class _Seen:
 
     fields: dict[str, Any]
     size: int
-    body: list[tuple[str, str, int]] | None
+    body: _Parts | None
     thread: int | None
     gm_id: int | None
     labelled: bool
@@ -468,6 +633,10 @@ class _Work:
     # then the copy's), and what held back a row whose thread did not qualify.
     bodies: dict[int, tuple[_Parts, _Parts]] = field(default_factory=dict)
     held: dict[int, set[str]] = field(default_factory=dict)
+    # By line: rows whose content was (or had been) read, and those of them
+    # that matched, so passed only because of what the parts hold.
+    content_checked: set[int] = field(default_factory=set)
+    content_matched: set[int] = field(default_factory=set)
 
     def unsettled(self) -> list[Row]:
         return [r for r in self.rows if r.line not in self.status]
@@ -548,13 +717,29 @@ def _compare(seen: _Seen, data: dict[bytes, Any], row: Row, work: _Work) -> str:
     work.gaps.append(seen.size - size)
     if not _size_ok(seen.size, size):
         return "size_smaller"
-    body = _body_parts(data.get(b"BODYSTRUCTURE"))
-    if body is None or seen.body is None:
+    return _compare_bodies(
+        seen.body, _body_parts(data.get(b"BODYSTRUCTURE")), row, work
+    )
+
+
+def _compare_bodies(
+    ours: _Parts | None, theirs: _Parts | None, row: Row, work: _Work
+) -> str:
+    """What the two structures alone say about the two bodies."""
+    if ours is None or theirs is None:
         return "body_unknown"
-    if body == seen.body:
+    if ours == theirs:
         return _OK
-    work.bodies[row.line] = (seen.body, body)
-    return "body_differs"
+    work.bodies[row.line] = (ours, theirs)
+    if [leaf.shape() for leaf in ours] != [leaf.shape() for leaf in theirs]:
+        return "body_differs"  # not the same parts in the same places
+    if any(
+        max(mine.size, yours.size) > PART_BYTES_LIMIT
+        for mine, yours in zip(ours, theirs, strict=True)
+        if mine != yours
+    ):
+        return "body_too_large"  # not read, so not compared: judge it by hand
+    return _CONTENT
 
 
 def _folders(client: Any) -> dict[str, tuple[set[bytes], str]]:
@@ -583,13 +768,119 @@ _INCOMPLETE_ANSWER = (
 )
 
 
+def _check_content(
+    gmail_client: Any,
+    client: Any,
+    name: str,
+    rows: list[Row],
+    work: _Work,
+    budget: _Budget,
+    memory: ContentMemory,
+    key: Callable[[Row], Any],
+    started: bool,
+) -> bool:
+    """Read the parts that differ in size, on both sides, and compare them.
+
+    Bodies are only peeked at, so nothing is marked read. A row there is no
+    time for keeps its provisional mark; the caller turns that into "not
+    reached", never into a refusal.
+    """
+    def settle(row: Row, verdict: str) -> None:
+        work.status[row.line] = verdict
+        work.content_checked.add(row.line)
+        if verdict == _OK:
+            work.content_matched.add(row.line)
+            del work.bodies[row.line]
+
+    unread: list[Row] = []
+    for row in rows:  # what is already known costs nothing: settle it first
+        known = memory.get(key(row))
+        if known is None:
+            unread.append(row)
+        else:
+            settle(row, known)
+    selected = False
+    for row in unread:
+        if started and budget.spent():
+            return started
+        started = True
+        if not selected:
+            validity = _uidvalidity(client.select_folder(name, readonly=True))
+            selected = True
+            if validity is None:
+                raise QueryMoveUnsupportedError(
+                    "the copy's server did not report UIDVALIDITY for a "
+                    "mailbox, so its UIDs cannot be trusted"
+                )
+            if validity != row.copy_uidvalidity:
+                # Rebuilt since the first pass, a moment ago: these UIDs no
+                # longer name the messages that were just checked.
+                _settle(work, unread, "copy_missing")
+                return started
+        verdict = _read_and_compare(gmail_client, client, row, work.bodies[row.line])
+        if verdict is None:
+            # No answer for a part that was asked for. That is not a
+            # difference, and not "cannot be read" either: nothing was seen.
+            work.status[row.line] = _NOT_REACHED
+            continue
+        memory.put(key(row), verdict)
+        settle(row, verdict)
+    return started
+
+
+def _read_and_compare(
+    gmail_client: Any, client: Any, row: Row, bodies: tuple[_Parts, _Parts]
+) -> str | None:
+    """Fetch the parts that differ from both sides. None: one did not come."""
+    pairs = [(a, b) for a, b in zip(*bodies, strict=True) if a != b]
+    wanted = [f"BODY.PEEK[{a.section}]" for a, _b in pairs]
+    mine = gmail_client.fetch([row.uid], wanted).get(row.uid) or {}
+    yours = client.fetch([row.copy_uid], wanted).get(row.copy_uid) or {}
+    answers = [f"BODY[{a.section}]".encode() for a, _b in pairs]
+    if any(mine.get(n) is None or yours.get(n) is None for n in answers):
+        return None
+    for (a, b), answer in zip(pairs, answers, strict=True):
+        verdict = _same_content(a, b, mine[answer], yours[answer])
+        if verdict != _OK:
+            return verdict
+    return _OK
+
+
 def _read_copies(
     gmail: _Connector,
+    gmail_client: Any,
+    source: tuple[str, int],
     copies: Callable[[str], _Connector],
     work: _Work,
     budget: _Budget,
+    memory: ContentMemory,
 ) -> None:
-    """Stage two: does each row's copy still exist, and is it the same?"""
+    """Stage two: does each row's copy still exist, and is it the same?
+
+    Two passes. The first makes every cheap check for every row. Only then
+    are parts read for the rows that need it, so a slow read can never keep
+    a cheap check from being made. Whatever is still waiting for its
+    content to be read when the stage ends becomes "not reached".
+    """
+    try:
+        _read_copies_in_two_passes(
+            gmail, gmail_client, source, copies, work, budget, memory
+        )
+    finally:
+        for row in work.rows:
+            if work.status.get(row.line) == _CONTENT:
+                work.status[row.line] = _NOT_REACHED
+
+
+def _read_copies_in_two_passes(
+    gmail: _Connector,
+    gmail_client: Any,
+    source: tuple[str, int],
+    copies: Callable[[str], _Connector],
+    work: _Work,
+    budget: _Budget,
+    memory: ContentMemory,
+) -> None:
     by_account: dict[str, dict[str, list[Row]]] = {}
     for row in work.rows:
         if row.line in work.seen and row.line not in work.status:
@@ -597,6 +888,7 @@ def _read_copies(
                 row.copy_mailbox, []
             ).append(row)
     started = False
+    readable: dict[str, tuple[_Connector, dict[str, list[Row]]]] = {}
     for account, mailboxes in by_account.items():
         pending = dict(mailboxes)
         for name in [n for n in pending if _is_trash_like(n)]:
@@ -608,12 +900,57 @@ def _read_copies(
             for rows in pending.values():
                 _settle(work, rows, "copy_same_account")
             continue
+        readable[account] = (connector, pending)
         with _reading(connector) as client:
             folders = _folders(client)
             for name, rows in pending.items():
                 started = _read_copy_mailbox(
                     client, name, rows, folders.get(name), work, budget, started
                 )
+    _read_contents(gmail, gmail_client, source, readable, work, budget, memory)
+
+
+def _read_contents(
+    gmail: _Connector,
+    gmail_client: Any,
+    source: tuple[str, int],
+    readable: dict[str, tuple[_Connector, dict[str, list[Row]]]],
+    work: _Work,
+    budget: _Budget,
+    memory: ContentMemory,
+) -> None:
+    """The second pass: read parts for the rows the first pass left waiting."""
+    started = False
+    for connector, pending in readable.values():
+        waiting = {
+            name: [r for r in rows if work.status.get(r.line) == _CONTENT]
+            for name, rows in pending.items()
+        }
+        if not any(waiting.values()):
+            continue
+        copy_identity = _identity(connector)
+        if not started:
+            # Nothing relies on which mailbox an earlier stage left open.
+            live = _uidvalidity(gmail_client.select_folder(source[0], readonly=True))
+            if live != source[1]:
+                raise IMAPClientError(_INCOMPLETE_ANSWER)
+
+        def key(row: Row, copy_identity: Any = copy_identity) -> Any:
+            # Both messages, exactly: a rebuilt mailbox on either side has
+            # another UIDVALIDITY and so is never taken for the same pair.
+            named = (
+                *_identity(gmail), *source, row.uid,
+                *copy_identity, row.copy_mailbox, row.copy_uidvalidity, row.copy_uid,
+            )
+            return None if any(part is None for part in named) else named
+
+        with _reading(connector) as client:
+            for name, rows in waiting.items():
+                if rows:
+                    started = _check_content(
+                        gmail_client, client, name, rows, work, budget,
+                        memory, key, started,
+                    )
 
 
 def _read_copy_mailbox(
@@ -825,8 +1162,9 @@ def _plain_token(name: str) -> str:
 
 def _shown_parts(parts: _Parts) -> list[list[Any]]:
     return [
-        [_plain_token(kind), _plain_token(sub), size]
-        for kind, sub, size in parts[:PART_LIMIT]
+        [_plain_token(leaf.kind), _plain_token(leaf.sub), leaf.size,
+         _plain_token(leaf.encoding), _plain_token(leaf.charset)]
+        for leaf in parts[:PART_LIMIT]
     ]
 
 
@@ -890,6 +1228,10 @@ def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
         "left_out_uids": {reason: sorted(found) for reason, found in uids.items()},
         "thread_held_back": {cause: sorted(found) for cause, found in held.items()},
         "body_differences": bodies,
+        "content_checked": len(work.content_checked),
+        "content_matched_uids": sorted(
+            row.uid for row in work.rows if row.line in work.content_matched
+        ),
         "rows_not_reached": not_reached,
         "threads_checked": work.threads_checked,
         "label": label,
@@ -917,6 +1259,7 @@ def preview(
     rows: list[Row],
     budget: float = TIME_BUDGET_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    matches: ContentMemory | None = None,
 ) -> dict[str, Any]:
     """Check every row against both servers. Changes nothing."""
     _reject_control_chars(source_mailbox, "source_mailbox")
@@ -935,7 +1278,10 @@ def preview(
                 "preview cannot be bound to it safely"
             )
         _read_gmail(client, work, validity, label, timer)
-        _read_copies(connector, copies, work, timer)
+        _read_copies(
+            connector, client, (source_mailbox, validity), copies, work, timer,
+            matches if matches is not None else _MEMORY,
+        )
         _check_threads(client, all_mail, work, timer)
     result, to_label = _report(work, label)
     if to_label:

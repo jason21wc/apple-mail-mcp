@@ -8,9 +8,12 @@ expunge: a commit that reached for one would fail here.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import csv
+import dataclasses
 import json
+import quopri
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -41,14 +44,69 @@ def _envelope(message: dict[str, Any]) -> Envelope:
     )
 
 
+def _part(part: Any) -> dict[str, Any]:
+    """A part as a dict. A bare ``(type, subtype, size)`` gets made-up content
+    of exactly that size, different for every size."""
+    if isinstance(part, dict):
+        return part
+    kind, sub, size = part
+    seed = f"{kind}/{sub}/{size}:".encode("ascii", "replace")
+    raw = (seed * (size // len(seed) + 1))[:size]
+    return {"kind": kind, "sub": sub, "raw": raw, "charset": "utf-8"}
+
+
+def _leaf(part: Any) -> Any:
+    part = _part(part)
+    params: tuple[bytes, ...] = ()
+    if part.get("charset"):
+        params += (b"CHARSET", part["charset"].encode())
+    if part.get("name"):
+        params += (part.get("name_key", "NAME").encode(), part["name"].encode())
+    leaf: list[Any] = [
+        part["kind"].encode("ascii", "replace"), part["sub"].encode("ascii", "replace"),
+        params or None, None, None, part.get("encoding", "7BIT").encode(),
+        part.get("size", len(part["raw"])),
+    ]
+    if part["kind"] == "text":
+        leaf.append(10)  # lines
+    leaf.append(None)  # MD5
+    if part.get("disposition"):
+        named = (b"FILENAME", b"notes.txt") if part.get("filename", True) else None
+        leaf.append((part["disposition"].encode(), named))
+    return tuple(leaf)
+
+
 def _structure(message: dict[str, Any]) -> Any:
     """A BODYSTRUCTURE as imapclient hands it over: leaves, or a multipart."""
-    leaves = [
-        (kind.encode(), sub.encode(), (b"CHARSET", b"utf-8"), None, None, b"7BIT",
-         size, 10)
-        for kind, sub, size in message["parts"]
-    ]
-    return leaves[0] if len(leaves) == 1 else (leaves, b"MIXED")
+    leaves = [_leaf(part) for part in message["parts"]]
+    if len(leaves) == 1:
+        return leaves[0]
+    if message.get("nested"):
+        return ([leaves[0], (leaves[1:], b"RELATED")], b"MIXED")
+    return (leaves, b"MIXED")
+
+
+def _sections(message: dict[str, Any]) -> list[str]:
+    count = len(message["parts"])
+    if count == 1:
+        return ["1"]
+    if message.get("nested"):
+        return ["1", *(f"2.{n}" for n in range(1, count))]
+    return [str(n) for n in range(1, count + 1)]
+
+
+def _answer_parts(message: dict[str, Any], wanted: list[str], data: dict[bytes, Any]) -> None:
+    """Fill in the ``BODY[section]`` answers a fetch asked for."""
+    sections = _sections(message)
+    overrides = message.get("answers", {})
+    for item in wanted:
+        if not item.startswith("BODY.PEEK["):
+            assert not item.startswith("BODY["), "a body is only ever peeked at"
+            continue
+        section = item[len("BODY.PEEK["):-1]
+        raw = overrides.get(section, _part(message["parts"][sections.index(section)])["raw"])
+        if raw is not None:
+            data[f"BODY[{section}]".encode()] = raw
 
 
 class GmailClient:
@@ -67,6 +125,7 @@ class GmailClient:
         self.fail_fetch: Exception | None = None
         self.fail_store: Exception | None = None
         self.ignore_store = False
+        self.on_peek: Any = None
 
     def add(
         self, uid: int, *, thread: int | None = None, in_source: bool = True,
@@ -130,7 +189,10 @@ class GmailClient:
                 data[b"X-GM-THRID"] = message["thread"]
             if "X-GM-MSGID" in parts:
                 data[b"X-GM-MSGID"] = msgid
+            _answer_parts(message, parts, data)
             out[uid] = data
+        if any(item.startswith("BODY.PEEK[") for item in parts) and self.on_peek:
+            self.on_peek()
         return out
 
     def search(self, criteria: list[Any], charset: str | None = None) -> list[int]:
@@ -173,6 +235,8 @@ class CopyClient:
         self.flags: dict[str, tuple[bytes, ...]] = {}
         self.uidvalidity: dict[str, int] = {}
         self.selected: list[tuple[str, bool]] = []
+        self.fetches: list[tuple[str, list[int], list[str]]] = []
+        self.rebuilt_on_select: dict[str, int] = {}
         self.normalise_times = True
         self.fail_fetch: Exception | None = None
         self.delimiter = b"/"
@@ -193,20 +257,29 @@ class CopyClient:
         assert readonly, "the copy's account is only ever read"
         self.selected.append((name, readonly))
         self._folder = name
+        times = sum(1 for seen, _ in self.selected if seen == name)
+        if self.rebuilt_on_select.get(name) == times:
+            self.uidvalidity[name] += 1
         return {b"UIDVALIDITY": self.uidvalidity[name]}
 
     def fetch(self, uids: list[int], parts: list[str]) -> dict[int, dict[bytes, Any]]:
+        self.fetches.append((self._folder, list(uids), list(parts)))
         if self.fail_fetch is not None:
             raise self.fail_fetch
         out: dict[int, dict[bytes, Any]] = {}
         for uid in uids:
             message = self.folders[self._folder].get(uid)
-            if message is not None:
+            if message is None:
+                continue
+            if "ENVELOPE" in parts:
                 out[uid] = {
                     b"ENVELOPE": _envelope(message), b"RFC822.SIZE": message["size"],
                     b"FLAGS": tuple(message.get("flags", ())),
                     b"BODYSTRUCTURE": _structure(message),
                 }
+            else:
+                out[uid] = {}
+            _answer_parts(message, parts, out[uid])
         return out
 
 
@@ -243,6 +316,7 @@ class World:
         self.gmail_conn = Connector(self.gmail, "imap.gmail.com", "me@work.example")
         self.icloud_conn = Connector(self.icloud, "imap.mail.me.com", "me@icloud.com")
         self.store = ll.LabelStore()
+        self.matches = ll.ContentMemory()
         self.rows: list[ll.Row] = []
         self.asked: list[str] = []
 
@@ -267,10 +341,18 @@ class World:
     def preview(self, **overrides: Any) -> dict[str, Any]:
         args: dict[str, Any] = {
             "account": "Work", "source_mailbox": SOURCE, "label": LABEL,
-            "rows": self.rows,
+            "rows": self.rows, "matches": self.matches,
         }
         args.update(overrides)
         return ll.preview(self.gmail_conn, self.copies, self.store, **args)
+
+    def peeks(self) -> list[str]:
+        """Every body section either account was asked for."""
+        return [
+            item for client in (self.gmail, self.icloud)
+            for _folder, _uids, parts in client.fetches
+            for item in parts if "BODY" in item and item != "BODYSTRUCTURE"
+        ]
 
     def commit(self, preview_id: str, **overrides: Any) -> dict[str, Any]:
         args: dict[str, Any] = {"preview_id": preview_id, "max_count": 5000}
@@ -1098,8 +1180,10 @@ class TestFullReport:
         world.pair(2)
         assert world.preview()["body_differences"] == [{
             "uid": 1,
-            "gmail_parts": [["text", "plain", 1_500], ["application", "pdf", 17_000]],
-            "copy_parts": [["text", "plain", 1_500], ["application", "pdf", 16_999]],
+            "gmail_parts": [["text", "plain", 1_500, "7bit", "utf-8"],
+                            ["application", "pdf", 17_000, "7bit", "utf-8"]],
+            "copy_parts": [["text", "plain", 1_500, "7bit", "utf-8"],
+                           ["application", "pdf", 16_999, "7bit", "utf-8"]],
             "gmail_part_count": 2,
             "copy_part_count": 2,
         }]
@@ -1131,3 +1215,382 @@ class TestFullReport:
         assert len(shown["gmail_parts"]) == ll.PART_LIMIT
         assert shown["gmail_part_count"] == ll.PART_LIMIT + 20
         assert shown["copy_part_count"] == ll.PART_LIMIT + 19
+
+
+def _text(raw: bytes, **more: Any) -> dict[str, Any]:
+    return {"kind": "text", "sub": "plain", "raw": raw, "charset": "utf-8", **more}
+
+
+def _image(raw: bytes, **more: Any) -> dict[str, Any]:
+    return {"kind": "image", "sub": "png", "raw": raw, "encoding": "BASE64", **more}
+
+
+def _b64(data: bytes) -> bytes:
+    return base64.b64encode(data)
+
+
+PROSE = (
+    b"Thanks for the introduction. Seeing with the building what we are looking "
+    b"at for our best path to lease-up, and what it costs per square foot.\r\n"
+    b"\r\nTalk soon\r\nOwen\r\n"
+)
+PHOTO = bytes(range(256)) * 9  # 2,304 bytes: base64 with no padding
+
+
+class TestContentCheck:
+    """When the parts match in kind but not in size, what they hold decides."""
+
+    def _one(self, world: World, ours: list[Any], theirs: list[Any]) -> dict[str, Any]:
+        world.pair(1, parts=ours, copy_changes={"parts": theirs})
+        return world.preview()
+
+    def test_the_same_text_encoded_two_ways_is_the_same(self, world: World) -> None:
+        wrapped = quopri.encodestring(PROSE)
+        assert wrapped != PROSE and b"=\r\n" in wrapped  # a soft line break
+        preview = self._one(
+            world, [_text(PROSE, encoding="8BIT")],
+            [_text(wrapped, encoding="QUOTED-PRINTABLE")],
+        )
+        assert preview["to_label"] == 1
+        assert preview["content_matched_uids"] == [1]
+        assert preview["content_checked"] == 1
+        assert preview["body_differences"] == []
+
+    def test_line_endings_and_trailing_space_do_not_count(self, world: World) -> None:
+        # The live case: one server kept an extra empty line at the end.
+        theirs = PROSE.replace(b"\r\n", b"\n").replace(b"Owen", b"Owen \t") + b"\n\n"
+        assert self._one(world, [_text(PROSE)], [_text(theirs)])["to_label"] == 1
+
+    @pytest.mark.parametrize(
+        "theirs",
+        [
+            PROSE.replace(b"Owen", b"Owan") + b"\r\n",
+            PROSE.replace(b"Talk soon", b"Talk  soon"),
+            PROSE.replace(b"Talk soon", b"Talk\x0csoon") + b"\r\n",
+            PROSE.replace(b"Owen\r\n", b"Owen\xc2\xa0\r\n"),
+            PROSE.replace(b"Talk soon\r\n", b""),
+            PROSE.replace(b"\r\n\r\nTalk", b"\r\nTalk"),
+        ],
+    )
+    def test_any_other_difference_in_text_counts(
+        self, world: World, theirs: bytes
+    ) -> None:
+        preview = self._one(world, [_text(PROSE)], [_text(theirs)])
+        assert _left_out(preview) == {"body_differs": 1}
+        assert preview["content_matched_uids"] == []
+        assert preview["content_checked"] == 1
+
+    def test_bytes_that_cannot_be_read_as_text_are_never_equal(
+        self, world: World
+    ) -> None:
+        preview = self._one(
+            world, [_text(b"abc \xff\xfe def\r\n")], [_text(b"abc \xfd\xfc def\r\n\r\n")]
+        )
+        assert _left_out(preview) == {"body_differs": 1}
+
+    def test_two_character_sets_are_not_reconciled(self, world: World) -> None:
+        preview = self._one(
+            world, [_text(PROSE)], [_text(PROSE + b"\r\n", charset="windows-1252")]
+        )
+        assert _left_out(preview) == {"body_differs": 1}
+
+    def test_a_character_set_that_is_not_ascii_based_gets_no_allowance(
+        self, world: World
+    ) -> None:
+        preview = self._one(
+            world, [_text(PROSE, charset="utf-16")],
+            [_text(PROSE + b"\r\n", charset="utf-16")],
+        )
+        assert _left_out(preview) == {"body_differs": 1}
+
+    def test_the_same_picture_with_and_without_a_final_line_break(
+        self, world: World
+    ) -> None:
+        preview = self._one(
+            world, [_text(PROSE), _image(_b64(PHOTO))],
+            [_text(PROSE), _image(_b64(PHOTO) + b"\r\n")],
+        )
+        assert preview["to_label"] == 1
+        assert preview["content_matched_uids"] == [1]
+        # Only the part that differed was fetched, from each side.
+        assert world.peeks() == ["BODY.PEEK[2]", "BODY.PEEK[2]"]
+
+    def test_a_picture_that_differs_by_one_byte(self, world: World) -> None:
+        other = PHOTO[:-1] + b"\x00"
+        preview = self._one(
+            world, [_image(_b64(PHOTO))], [_image(_b64(other) + b"\r\n")]
+        )
+        assert _left_out(preview) == {"body_differs": 1}
+
+    @pytest.mark.parametrize(
+        "theirs",
+        [
+            _b64(b"a") + b"YWJj",          # data after the padding
+            _b64(PHOTO) + b"!!",           # not base64 at all
+            _b64(PHOTO)[:-1],              # cut short
+        ],
+    )
+    def test_base64_that_is_not_clean_is_not_trusted(
+        self, world: World, theirs: bytes
+    ) -> None:
+        preview = self._one(world, [_image(_b64(PHOTO))], [_image(theirs)])
+        assert _left_out(preview) == {"body_unknown": 1}
+
+    @pytest.mark.parametrize(
+        "mark",
+        [
+            {"disposition": "attachment"},
+            {"disposition": "attachment", "filename": False},
+            {"disposition": "inline"},              # inline, but it has a file name
+            {"name": "notes.txt"},
+            {"name": "UTF-8''notes.txt", "name_key": "NAME*"},
+        ],
+    )
+    def test_a_text_file_that_is_attached_must_match_byte_for_byte(
+        self, world: World, mark: dict[str, str]
+    ) -> None:
+        preview = self._one(
+            world, [_text(b"hello\r\n"), _text(b"a,b\r\n1,2\r\n", **mark)],
+            [_text(b"hello\r\n"), _text(b"a,b\n1,2\n", **mark)],
+        )
+        assert _left_out(preview) == {"body_differs": 1}
+
+    def test_the_same_parts_arranged_differently_are_not_compared(
+        self, world: World
+    ) -> None:
+        parts = [_text(PROSE), _image(_b64(PHOTO)), _image(_b64(PHOTO[:300]))]
+        world.pair(1, parts=parts, copy_changes={"nested": True})
+        preview = world.preview()
+        assert _left_out(preview) == {"body_differs": 1}
+        assert world.peeks() == []
+
+    def test_a_nested_part_is_asked_for_by_its_own_number(self, world: World) -> None:
+        ours = [_text(PROSE), _image(_b64(PHOTO)), _image(_b64(PHOTO[:300]))]
+        theirs = [_text(PROSE), _image(_b64(PHOTO) + b"\r\n"), _image(_b64(PHOTO[:300]))]
+        world.pair(1, parts=ours, nested=True, copy_changes={"parts": theirs})
+        assert world.preview()["to_label"] == 1
+        assert world.peeks() == ["BODY.PEEK[2.1]", "BODY.PEEK[2.1]"]
+
+    def test_equal_sizes_cost_no_extra_reading(self, world: World) -> None:
+        world.pair(1, parts=[_text(PROSE), _image(_b64(PHOTO))])
+        preview = world.preview()
+        assert preview["to_label"] == 1
+        assert preview["content_checked"] == 0
+        assert world.peeks() == []
+
+    @pytest.mark.parametrize("answer", [b"", PROSE[:20], PROSE + b"\r\n" + b"x"])
+    def test_an_answer_of_the_wrong_length_cannot_be_judged(
+        self, world: World, answer: bytes
+    ) -> None:
+        world.pair(1, parts=[_text(PROSE)], copy_changes={
+            "parts": [_text(PROSE + b"\r\n")], "answers": {"1": answer},
+        })
+        assert _left_out(world.preview()) == {"body_unknown": 1}
+
+    @pytest.mark.parametrize("side", ["gmail", "copy"])
+    def test_a_part_that_did_not_come_is_not_a_verdict(
+        self, world: World, side: str
+    ) -> None:
+        row = world.pair(1, thread=42, parts=[_text(PROSE)],
+                         copy_changes={"parts": [_text(PROSE + b"\r\n")]})
+        world.pair(2, thread=42)
+        if side == "gmail":
+            world.gmail.messages[9001]["answers"] = {"1": None}
+        else:
+            world.icloud.folders[row.copy_mailbox][row.copy_uid]["answers"] = {"1": None}
+        preview = world.preview()
+        assert _left_out(preview) == {}
+        assert preview["rows_not_reached"] == 2     # its thread-mate waits with it
+        assert preview["content_checked"] == 0
+        # Nothing was learned, so it is asked again next time.
+        asked = len(world.peeks())
+        world.preview()
+        assert len(world.peeks()) == asked + 2
+
+    def test_an_empty_part_is_a_real_answer(self, world: World) -> None:
+        preview = self._one(
+            world, [_text(PROSE), _text(b"", encoding="7BIT", sub="html")],
+            [_text(PROSE), _text(b"", encoding="BASE64", sub="html")],
+        )
+        assert preview["to_label"] == 1
+
+    @pytest.mark.parametrize(
+        "theirs",
+        [b"Pay=\rNOT \nnow\r\n", b"Paynow=", b"Pay=ZZnow\r\n", b"Pay= now\r\n"],
+    )
+    def test_quoted_printable_that_is_not_clean_is_not_trusted(
+        self, world: World, theirs: bytes
+    ) -> None:
+        preview = self._one(
+            world, [_text(b"Paynow\r\n", encoding="QUOTED-PRINTABLE")],
+            [_text(theirs, encoding="QUOTED-PRINTABLE")],
+        )
+        assert _left_out(preview) == {"body_unknown": 1}
+
+    @pytest.mark.parametrize("sub", ["calendar", "x-diff", "csv"])
+    def test_only_the_message_text_gets_the_allowances(
+        self, world: World, sub: str
+    ) -> None:
+        preview = self._one(
+            world, [_text(b"BEGIN \r\nEND\r\n", sub=sub)],
+            [_text(b"BEGIN\r\nEND\r\n", sub=sub)],
+        )
+        assert _left_out(preview) == {"body_differs": 1}
+
+    def test_parts_are_read_in_every_mailbox_that_needs_it(self, world: World) -> None:
+        for uid, mailbox in ((1, "Opportunities/Hotels"), (2, "Opportunities/Office")):
+            world.pair(uid, mailbox=mailbox, parts=[_text(PROSE)],
+                       copy_changes={"parts": [_text(PROSE + b"\r\n")]})
+        preview = world.preview()
+        assert preview["content_matched_uids"] == [1, 2]
+        # Gmail is looking at the listed mailbox when its parts are read.
+        assert all(
+            folder == SOURCE for folder, _uids, parts in world.gmail.fetches
+            if any(p.startswith("BODY.PEEK[") for p in parts)
+        )
+
+    def test_a_copy_mailbox_rebuilt_between_the_two_passes(self, world: World) -> None:
+        world.pair(1, parts=[_text(PROSE)],
+                   copy_changes={"parts": [_text(PROSE + b"\r\n")]})
+        world.icloud.rebuilt_on_select = {"Opportunities/Hotels": 2}
+        preview = world.preview()
+        assert _left_out(preview) == {"copy_missing": 1}
+        assert world.peeks() == []
+
+    def test_an_unknown_encoding_decides_nothing(self, world: World) -> None:
+        preview = self._one(
+            world, [_image(PHOTO, encoding="X-UUENCODE")],
+            [_image(PHOTO + b"\r\n", encoding="X-UUENCODE")],
+        )
+        assert _left_out(preview) == {"body_unknown": 1}
+
+    def test_a_very_large_part_is_not_fetched(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "PART_BYTES_LIMIT", 100)
+        preview = self._one(
+            world, [_image(_b64(PHOTO))], [_image(_b64(PHOTO) + b"\r\n")]
+        )
+        assert _left_out(preview) == {"body_too_large": 1}
+        assert world.peeks() == []
+
+    def test_a_refusal_still_shows_both_sides(self, world: World) -> None:
+        preview = self._one(
+            world, [_text(PROSE)], [_text(PROSE + b"more\r\n", encoding="8BIT")]
+        )
+        assert preview["body_differences"] == [{
+            "uid": 1,
+            "gmail_parts": [["text", "plain", len(PROSE), "7bit", "utf-8"]],
+            "copy_parts": [["text", "plain", len(PROSE) + 6, "8bit", "utf-8"]],
+            "gmail_part_count": 1,
+            "copy_part_count": 1,
+        }]
+
+
+class TestContentCheckAndTime:
+    def _slow(self, world: World) -> list[float]:
+        """Every body fetch from Gmail takes longer than a whole preview may."""
+        now = [0.0]
+        world.gmail.on_peek = lambda: now.__setitem__(0, now[0] + 100.0)
+        return now
+
+    def _needs_check(self, world: World, uid: int, **fields: Any) -> None:
+        world.pair(uid, parts=[_text(PROSE)],
+                   copy_changes={"parts": [_text(PROSE + b"\r\n")]}, **fields)
+
+    def test_running_out_of_time_is_not_a_refusal(self, world: World) -> None:
+        now = self._slow(world)
+        self._needs_check(world, 1)
+        self._needs_check(world, 2, thread=42)
+        world.pair(3, thread=42)                       # fine, but shares a thread
+        world.pair(4, mailbox="Opportunities/Office", copy_changes={"size": 10})
+        preview = world.preview(clock=lambda: now[0])
+        assert preview["to_label"] == 1               # uid 1: the first always runs
+        assert preview["content_matched_uids"] == [1]
+        assert preview["rows_not_reached"] == 2       # uid 2, and uid 3 with it
+        # The cheap checks all ran before any content was read.
+        assert _left_out(preview) == {"size_smaller": 1}
+        assert preview["thread_held_back"] == {
+            "by_listed_row_that_failed": [], "by_message_not_in_list": [],
+        }
+
+    def test_a_second_preview_does_not_repeat_what_matched(self, world: World) -> None:
+        now = self._slow(world)
+        self._needs_check(world, 1)
+        self._needs_check(world, 2)
+        self._needs_check(world, 3)
+        first = world.preview(clock=lambda: now[0])
+        assert (first["to_label"], first["rows_not_reached"]) == (1, 2)
+        asked = len(world.peeks())
+        second = world.preview(clock=lambda: now[0])
+        assert (second["to_label"], second["rows_not_reached"]) == (2, 1)
+        assert second["content_matched_uids"] == [1, 2]
+        assert len(world.peeks()) == asked + 2        # only uid 2 was read again
+        third = world.preview(clock=lambda: now[0])
+        assert (third["to_label"], third["rows_not_reached"]) == (3, 0)
+
+    def test_a_remembered_match_belongs_to_those_exact_messages(
+        self, world: World
+    ) -> None:
+        self._needs_check(world, 1)
+        world.preview()
+        asked = len(world.peeks())
+        # The copy's mailbox was rebuilt: same numbers, not the same messages.
+        world.icloud.uidvalidity["Opportunities/Hotels"] = COPY_VALIDITY + 1
+        world.rows = [
+            dataclasses.replace(row, copy_uidvalidity=COPY_VALIDITY + 1)
+            for row in world.rows
+        ]
+        assert world.preview()["to_label"] == 1
+        assert len(world.peeks()) == asked + 2
+
+    def test_a_refusal_is_remembered_too_and_still_explained(
+        self, world: World
+    ) -> None:
+        world.pair(1, parts=[_text(PROSE)],
+                   copy_changes={"parts": [_text(PROSE + b"more\r\n")]})
+        world.preview()
+        asked = len(world.peeks())
+        again = world.preview()
+        assert _left_out(again) == {"body_differs": 1}
+        assert again["body_differences"][0]["uid"] == 1
+        assert len(world.peeks()) == asked
+
+    def test_refused_rows_at_the_top_do_not_use_up_every_call(
+        self, world: World
+    ) -> None:
+        now = self._slow(world)
+        for uid in (1, 2):
+            world.pair(uid, parts=[_text(PROSE)],
+                       copy_changes={"parts": [_text(PROSE + b"more\r\n")]})
+        self._needs_check(world, 3)
+        for expected in (
+            ({"body_differs": 1}, 0, 2), ({"body_differs": 2}, 0, 1),
+            ({"body_differs": 2}, 1, 0),
+        ):
+            preview = world.preview(clock=lambda: now[0])
+            assert (_left_out(preview), preview["to_label"],
+                    preview["rows_not_reached"]) == expected
+
+    def test_the_memory_is_bounded(self) -> None:
+        memory = ll.ContentMemory(limit=3)
+        for number in range(5):
+            memory.put(("k", number), "ok")
+        assert [memory.get(("k", n)) for n in range(5)] == [None, None, "ok", "ok", "ok"]
+
+    def test_a_pair_that_cannot_be_named_exactly_is_not_remembered(
+        self, world: World
+    ) -> None:
+        world.icloud_conn._host = None
+        self._needs_check(world, 1)
+        world.preview()
+        asked = len(world.peeks())
+        assert world.preview()["to_label"] == 1
+        assert len(world.peeks()) == asked + 2
+
+    def test_bodies_are_only_ever_peeked_at(self, world: World) -> None:
+        self._needs_check(world, 1)
+        world.preview()
+        assert world.peeks() and all(p.startswith("BODY.PEEK[") for p in world.peeks())
+        assert all(readonly for _name, readonly in world.icloud.selected)
+        assert world.gmail.stores == []
