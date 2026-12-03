@@ -2696,6 +2696,9 @@ async def preview_add_label(
         another listed row failed or the thread holds a message that is
         not in the list); ``body_differences`` (both sides' part types,
         sizes, encodings and character sets for up to 20 refused rows);
+        ``content_matched_mislabelled_uids`` (rows that passed although
+        one side's text is labelled quoted-printable but stored decoded;
+        the text matches exactly, spot-check these as well);
         ``content_matched_uids`` (rows that passed only because their
         parts were read and found the same: the ones to spot-check before
         deleting) and ``content_checked``;

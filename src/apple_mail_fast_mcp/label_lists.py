@@ -135,6 +135,9 @@ _NOT_REACHED = "not_reached"
 # Provisional, inside stage two only: the parts match in kind and place but
 # not in size, so what they hold has to be read. Never outlives the stage.
 _CONTENT = "needs_content_check"
+# Inside the content check only: the same, but one side's text carries the
+# wrong encoding label. Reported apart; the row's status is plain "ok".
+_OK_MISLABELLED = "ok_mislabelled"
 
 # A part bigger than this (as stored, encoded) is not read for comparison.
 PART_BYTES_LIMIT = 2 * 1024 * 1024
@@ -143,7 +146,12 @@ MATCH_MEMORY_LIMIT = 100_000
 # bytes as in ASCII, so line endings can be made uniform without decoding.
 _ASCII_BASED = ("us-ascii", "ascii", "utf-8", "utf8", "iso-8859-", "windows-125", "cp125")
 _PLAIN_ENCODINGS = frozenset({"", "7bit", "8bit", "binary"})
-_BAD_QUOTED_PRINTABLE = re.compile(rb"=(?![0-9A-Fa-f]{2}|[ \t]*\r?\n)")
+_BAD_QUOTED_PRINTABLE = re.compile(rb"=(?![0-9A-Fa-f]{2}|\r?\n)")
+# In text taken as it is stored, any equals sign a quoted-printable reader
+# could act on: before a hex pair, a line break (padded or not), another
+# equals sign, or the end.
+_QP_WOULD_ACT = re.compile(rb"=(?:[0-9A-Fa-f]{2}|[ \t]*\r?\n|[ \t]*\r|=|[ \t]*\Z)")
+_WRONG_LENGTH = "not the length the server said it was"
 # Only the message text itself gets the line-ending allowances.
 _BODY_TEXT = frozenset({"plain", "html"})
 
@@ -506,33 +514,59 @@ def _body_parts(structure: Any, section: str = "", depth: int = 0) -> _Parts | N
     )]
 
 
-def _decoded(raw: Any, leaf: _Leaf) -> bytes | None:
-    """The part's content with its transfer encoding undone, or None.
+_NOT_CLEAN_QP = "quoted-printable that is not clean"
 
-    None means "cannot tell": the answer was not the whole part, or it is in
-    an encoding this does not read. Base64 is read strictly, so stray or
-    trailing data is an error and never something quietly dropped.
+
+def _decoded(raw: Any, leaf: _Leaf) -> tuple[bytes | None, str]:
+    """The part's content with its transfer encoding undone.
+
+    Or None and the reason it cannot be told: the answer was not the whole
+    part, or it is in an encoding this does not read, or the encoding is
+    malformed. Both encodings are read strictly, so stray or trailing data
+    is an error and never something quietly dropped.
     """
     if not isinstance(raw, (bytes, bytearray)) or len(raw) != leaf.size:
-        return None
+        return None, _WRONG_LENGTH
     stored: bytes = bytes(raw)
     if leaf.encoding in _PLAIN_ENCODINGS:
-        return stored
+        return stored, ""
     if leaf.encoding == "quoted-printable":
         # The decoder forgives malformed input by dropping it, which could
         # make two different texts decode alike. Anything but "=XX" or a
         # soft line break after an equals sign is refused instead.
         if _BAD_QUOTED_PRINTABLE.search(stored):
-            return None
-        return bytes(quopri.decodestring(stored))
+            return None, _NOT_CLEAN_QP
+        return bytes(quopri.decodestring(stored)), ""
     if leaf.encoding == "base64":
         try:
             return base64.b64decode(
                 stored.replace(b"\r", b"").replace(b"\n", b""), validate=True
-            )
+            ), ""
         except (binascii.Error, ValueError):
-            return None
-    return None
+            return None, "base64 that is not clean"
+    return None, f"an encoding this cannot read ({_plain_token(leaf.encoding) or 'none'})"
+
+
+def _as_stored(raw: Any) -> tuple[bytes | None, str]:
+    """A text part that says quoted-printable but is not, taken as it is.
+
+    Seen on real mail: a copy whose text is stored already decoded while its
+    header still says quoted-printable. The text is right and the label is
+    wrong. It is accepted as its plain bytes only when reading it the way
+    the label says would give the very same text, so that there is one
+    answer to what the part holds whichever way a mail program reads it.
+    That is checked two ways: no equals sign stands where any
+    quoted-printable reader could act on it, and this library's own lenient
+    decoder leaves the text unchanged.
+    """
+    stored = bytes(raw)
+    if (_QP_WOULD_ACT.search(stored)
+            or _text_lines(bytes(quopri.decodestring(stored))) != _text_lines(stored)):
+        return None, (
+            "says quoted-printable but is not, and reading it as "
+            "quoted-printable would change it"
+        )
+    return stored, ""
 
 
 def _text_lines(content: bytes) -> bytes:
@@ -546,21 +580,31 @@ def _text_lines(content: bytes) -> bytes:
     return b"\n".join(lines)
 
 
-def _same_content(ours: _Leaf, theirs: _Leaf, mine: Any, yours: Any) -> str:
-    one, other = _decoded(mine, ours), _decoded(yours, theirs)
-    if one is None or other is None:
-        return "body_unknown"
-    if one == other:
-        return _OK
+def _same_content(
+    ours: _Leaf, theirs: _Leaf, mine: Any, yours: Any
+) -> tuple[str, str]:
+    """A verdict on one part, and for "cannot tell" which side and why."""
     body_text = (
         ours.kind == "text" and ours.sub in _BODY_TEXT
         and not ours.attached and not theirs.attached
         and ours.charset == theirs.charset
         and (not ours.charset or ours.charset.startswith(_ASCII_BASED))
     )
-    if body_text and _text_lines(one) == _text_lines(other):
-        return _OK
-    return "body_differs"
+    mislabelled = False
+    contents: list[bytes] = []
+    for side, leaf, raw in (("gmail", ours, mine), ("copy", theirs, yours)):
+        content, why = _decoded(raw, leaf)
+        if content is None and body_text and why == _NOT_CLEAN_QP:
+            content, why = _as_stored(raw)
+            if content is not None:
+                mislabelled = True
+        if content is None:
+            return "body_unknown", f"{side} part {leaf.section}: {why}"
+        contents.append(content)
+    one, other = contents
+    if one == other or (body_text and _text_lines(one) == _text_lines(other)):
+        return (_OK_MISLABELLED if mislabelled else _OK), ""
+    return "body_differs", ""
 
 
 class ContentMemory:
@@ -579,16 +623,16 @@ class ContentMemory:
 
     def __init__(self, limit: int = MATCH_MEMORY_LIMIT) -> None:
         self._limit = limit
-        self._seen: dict[Any, str] = {}
+        self._seen: dict[Any, tuple[str, str]] = {}
         self._lock = threading.Lock()
 
-    def get(self, key: Any) -> str | None:
+    def get(self, key: Any) -> tuple[str, str] | None:
         if key is None:
             return None
         with self._lock:
             return self._seen.get(key)
 
-    def put(self, key: Any, verdict: str) -> None:
+    def put(self, key: Any, verdict: tuple[str, str]) -> None:
         if key is None:
             return
         with self._lock:
@@ -637,6 +681,10 @@ class _Work:
     # that matched, so passed only because of what the parts hold.
     content_checked: set[int] = field(default_factory=set)
     content_matched: set[int] = field(default_factory=set)
+    # ...and those that matched although one side's text carries the wrong
+    # encoding label; and, for a row that could not be judged, why.
+    content_mislabelled: set[int] = field(default_factory=set)
+    why: dict[int, str] = field(default_factory=dict)
 
     def unsettled(self) -> list[Row]:
         return [r for r in self.rows if r.line not in self.status]
@@ -785,12 +833,18 @@ def _check_content(
     time for keeps its provisional mark; the caller turns that into "not
     reached", never into a refusal.
     """
-    def settle(row: Row, verdict: str) -> None:
-        work.status[row.line] = verdict
+    def settle(row: Row, verdict: tuple[str, str]) -> None:
+        status, why = verdict
         work.content_checked.add(row.line)
-        if verdict == _OK:
-            work.content_matched.add(row.line)
+        if status in (_OK, _OK_MISLABELLED):
+            work.status[row.line] = _OK
+            passed = work.content_matched if status == _OK else work.content_mislabelled
+            passed.add(row.line)
             del work.bodies[row.line]
+            return
+        work.status[row.line] = status
+        if why:
+            work.why[row.line] = why
 
     unread: list[Row] = []
     for row in rows:  # what is already known costs nothing: settle it first
@@ -823,14 +877,17 @@ def _check_content(
             # difference, and not "cannot be read" either: nothing was seen.
             work.status[row.line] = _NOT_REACHED
             continue
-        memory.put(key(row), verdict)
+        if verdict[1].endswith(_WRONG_LENGTH):
+            pass  # may be a passing fault of the read: judge it afresh next time
+        else:
+            memory.put(key(row), verdict)
         settle(row, verdict)
     return started
 
 
 def _read_and_compare(
     gmail_client: Any, client: Any, row: Row, bodies: tuple[_Parts, _Parts]
-) -> str | None:
+) -> tuple[str, str] | None:
     """Fetch the parts that differ from both sides. None: one did not come."""
     pairs = [(a, b) for a, b in zip(*bodies, strict=True) if a != b]
     wanted = [f"BODY.PEEK[{a.section}]" for a, _b in pairs]
@@ -839,11 +896,13 @@ def _read_and_compare(
     answers = [f"BODY[{a.section}]".encode() for a, _b in pairs]
     if any(mine.get(n) is None or yours.get(n) is None for n in answers):
         return None
+    mislabelled = False
     for (a, b), answer in zip(pairs, answers, strict=True):
-        verdict = _same_content(a, b, mine[answer], yours[answer])
-        if verdict != _OK:
-            return verdict
-    return _OK
+        status, why = _same_content(a, b, mine[answer], yours[answer])
+        if status not in (_OK, _OK_MISLABELLED):
+            return status, why
+        mislabelled = mislabelled or status == _OK_MISLABELLED
+    return (_OK_MISLABELLED if mislabelled else _OK), ""
 
 
 def _read_copies(
@@ -1168,6 +1227,24 @@ def _shown_parts(parts: _Parts) -> list[list[Any]]:
     ]
 
 
+def _content_report(work: _Work) -> dict[str, Any]:
+    """What reading the parts showed: how many rows needed it, which passed
+    by it (and which of those under a wrong encoding label), and why any
+    could not be judged."""
+    def uids(lines: set[int]) -> list[int]:
+        return sorted(row.uid for row in work.rows if row.line in lines)
+
+    return {
+        "content_checked": len(work.content_checked),
+        "content_matched_uids": uids(work.content_matched),
+        "content_matched_mislabelled_uids": uids(work.content_mislabelled),
+        "body_unknown_why": {
+            str(row.uid): work.why[row.line]
+            for row in work.rows if row.line in work.why
+        },
+    }
+
+
 def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
     left_out: Counter[str] = Counter()
     samples: dict[str, list[dict[str, Any]]] = {}
@@ -1194,6 +1271,7 @@ def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
                 "copy_parts": _shown_parts(pair[1]),
                 "gmail_part_count": len(pair[0]),
                 "copy_part_count": len(pair[1]),
+                **({"why": work.why[row.line]} if row.line in work.why else {}),
             })
 
     for row in work.rows:
@@ -1228,10 +1306,7 @@ def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
         "left_out_uids": {reason: sorted(found) for reason, found in uids.items()},
         "thread_held_back": {cause: sorted(found) for cause, found in held.items()},
         "body_differences": bodies,
-        "content_checked": len(work.content_checked),
-        "content_matched_uids": sorted(
-            row.uid for row in work.rows if row.line in work.content_matched
-        ),
+        **_content_report(work),
         "rows_not_reached": not_reached,
         "threads_checked": work.threads_checked,
         "label": label,

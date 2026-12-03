@@ -1415,17 +1415,25 @@ class TestContentCheck:
         assert preview["to_label"] == 1
 
     @pytest.mark.parametrize(
-        "theirs",
-        [b"Pay=\rNOT \nnow\r\n", b"Paynow=", b"Pay=ZZnow\r\n", b"Pay= now\r\n"],
+        ("theirs", "reason"),
+        [
+            # A decoder would drop part of these: what they hold cannot be said.
+            (b"Pay=\rNOT \nnow\r\n", "body_unknown"),
+            (b"Paynow=", "body_unknown"),
+            # These read the same either way, and they are not the same text.
+            (b"Pay=ZZnow\r\n", "body_differs"),
+            (b"Pay= now\r\n", "body_differs"),
+        ],
     )
-    def test_quoted_printable_that_is_not_clean_is_not_trusted(
-        self, world: World, theirs: bytes
+    def test_quoted_printable_that_is_not_clean_never_passes_as_the_same(
+        self, world: World, theirs: bytes, reason: str
     ) -> None:
         preview = self._one(
             world, [_text(b"Paynow\r\n", encoding="QUOTED-PRINTABLE")],
             [_text(theirs, encoding="QUOTED-PRINTABLE")],
         )
-        assert _left_out(preview) == {"body_unknown": 1}
+        assert _left_out(preview) == {reason: 1}
+        assert preview["to_label"] == 0
 
     @pytest.mark.parametrize("sub", ["calendar", "x-diff", "csv"])
     def test_only_the_message_text_gets_the_allowances(
@@ -1575,8 +1583,8 @@ class TestContentCheckAndTime:
     def test_the_memory_is_bounded(self) -> None:
         memory = ll.ContentMemory(limit=3)
         for number in range(5):
-            memory.put(("k", number), "ok")
-        assert [memory.get(("k", n)) for n in range(5)] == [None, None, "ok", "ok", "ok"]
+            memory.put(("k", number), ("ok", ""))
+        assert [memory.get(("k", n)) for n in range(5)] == [None, None, ("ok", ""), ("ok", ""), ("ok", "")]
 
     def test_a_pair_that_cannot_be_named_exactly_is_not_remembered(
         self, world: World
@@ -1594,3 +1602,202 @@ class TestContentCheckAndTime:
         assert world.peeks() and all(p.startswith("BODY.PEEK[") for p in world.peeks())
         assert all(readonly for _name, readonly in world.icloud.selected)
         assert world.gmail.stores == []
+
+
+LINKED = (
+    b"Please see https://careers.example/?utm_source=emailsig&utm_medium=jobshare "
+    b"and tell me what you think of it before the end of the week.\r\n\r\nWillis\r\n"
+)
+
+
+def _qp(text: bytes) -> bytes:
+    """The text properly encoded: every equals sign written as =3D."""
+    encoded = quopri.encodestring(text)
+    assert b"=3D" in encoded
+    return encoded
+
+
+class TestMislabelledCopies:
+    """Seen on real mail: a copy whose text is stored decoded while its header
+    still says quoted-printable. The text is right; the label is wrong."""
+
+    def _pair(self, world: World, ours: bytes, theirs: bytes, **mark: Any) -> dict[str, Any]:
+        world.pair(
+            1, parts=[_text(ours, encoding="QUOTED-PRINTABLE", **mark)],
+            copy_changes={"parts": [_text(theirs, encoding="QUOTED-PRINTABLE", **mark)]},
+        )
+        return world.preview()
+
+    def test_the_same_text_under_a_wrong_label_passes_and_is_listed_apart(
+        self, world: World
+    ) -> None:
+        preview = self._pair(world, _qp(LINKED), LINKED)
+        assert preview["to_label"] == 1
+        assert preview["content_matched_uids"] == []
+        assert preview["content_matched_mislabelled_uids"] == [1]
+        assert preview["content_checked"] == 1
+
+    def test_it_works_whichever_side_carries_the_wrong_label(self, world: World) -> None:
+        preview = self._pair(world, LINKED, _qp(LINKED))
+        assert preview["content_matched_mislabelled_uids"] == [1]
+
+    def test_a_correctly_labelled_pair_is_not_listed_as_mislabelled(
+        self, world: World
+    ) -> None:
+        world.pair(1, parts=[_text(LINKED, encoding="8BIT")], copy_changes={
+            "parts": [_text(_qp(LINKED), encoding="QUOTED-PRINTABLE")],
+        })
+        preview = world.preview()
+        assert preview["content_matched_uids"] == [1]
+        assert preview["content_matched_mislabelled_uids"] == []
+
+    def test_text_that_differs_under_a_wrong_label_is_refused(self, world: World) -> None:
+        preview = self._pair(world, _qp(LINKED), LINKED.replace(b"Willis", b"Wallis"))
+        assert _left_out(preview) == {"body_differs": 1}
+        assert preview["content_matched_mislabelled_uids"] == []
+
+    @pytest.mark.parametrize(
+        "theirs",
+        [
+            # A mail program reading these as quoted-printable would change
+            # them, so what the copy "is" cannot be said.
+            LINKED.replace(b"utm_source=emailsig", b"id=AB12&x=email"),
+            LINKED.replace(b"Willis\r\n", b"Willis=\r\n"),
+        ],
+    )
+    def test_a_mislabelled_copy_that_decoding_would_change_is_not_judged(
+        self, world: World, theirs: bytes
+    ) -> None:
+        preview = self._pair(world, _qp(theirs), theirs)
+        assert _left_out(preview) == {"body_unknown": 1}
+        assert preview["body_differences"][0]["why"] == (
+            "copy part 1: says quoted-printable but is not, and reading it "
+            "as quoted-printable would change it"
+        )
+
+    def test_both_sides_mislabelled_are_compared_as_they_are(self, world: World) -> None:
+        assert self._pair(world, LINKED, LINKED + b"\r\n")[
+            "content_matched_mislabelled_uids"] == [1]
+
+    def test_both_sides_mislabelled_and_different(self, world: World) -> None:
+        preview = self._pair(world, LINKED, LINKED.replace(b"Willis", b"Wallis!"))
+        assert _left_out(preview) == {"body_differs": 1}
+
+    def test_one_mislabelled_part_among_clean_ones(self, world: World) -> None:
+        world.pair(
+            1,
+            parts=[_text(_qp(LINKED), encoding="QUOTED-PRINTABLE"),
+                   _image(_b64(PHOTO))],
+            copy_changes={"parts": [
+                _text(LINKED, encoding="QUOTED-PRINTABLE"),
+                _image(_b64(PHOTO) + b"\r\n"),
+            ]},
+        )
+        preview = world.preview()
+        assert preview["to_label"] == 1
+        assert preview["content_matched_mislabelled_uids"] == [1]
+        assert preview["content_matched_uids"] == []
+
+    @pytest.mark.parametrize(
+        ("ours", "theirs"),
+        [
+            # Readers disagree about an equals sign before padded line ends,
+            # doubled, or last of all: no single answer, so no verdict.
+            (b"a = b\r\nfoo=\r\nbar\r\n", b"a = b\r\nfoo= \r\nbar\r\n\r\n"),
+            (b"a = b\r\nx==y\r\n", b"a = b\r\nx==y\r\n\r\n"),
+            (b"a = b\r\nend=", b"a = b\r\nend= "),
+        ],
+    )
+    def test_an_equals_sign_any_reader_could_act_on_is_not_judged(
+        self, world: World, ours: bytes, theirs: bytes
+    ) -> None:
+        world.pair(1, parts=[_text(ours, encoding="7BIT")], copy_changes={
+            "parts": [_text(theirs, encoding="QUOTED-PRINTABLE")],
+        })
+        preview = world.preview()
+        assert _left_out(preview) == {"body_unknown": 1}
+        assert preview["to_label"] == 0
+
+    def test_padding_before_a_soft_break_is_not_clean_either(self, world: World) -> None:
+        # Properly encoded apart from the padding: still not one answer.
+        world.pair(1, parts=[_text(b"foo=\r\nbar\r\n", encoding="7BIT")], copy_changes={
+            "parts": [_text(b"foo= \r\nbar\r\n", encoding="QUOTED-PRINTABLE")],
+        })
+        assert world.preview()["to_label"] == 0
+
+    def test_a_mislabelled_file_is_not_given_the_benefit(self, world: World) -> None:
+        preview = self._pair(world, _qp(LINKED), LINKED, disposition="attachment")
+        assert _left_out(preview) == {"body_unknown": 1}
+        assert preview["body_differences"][0]["why"] == (
+            "copy part 1: quoted-printable that is not clean"
+        )
+        assert preview["body_unknown_why"] == {
+            "1": "copy part 1: quoted-printable that is not clean"
+        }
+
+    def test_the_listing_survives_a_second_preview(self, world: World) -> None:
+        self._pair(world, _qp(LINKED), LINKED)
+        asked = len(world.peeks())
+        again = world.preview()
+        assert again["content_matched_mislabelled_uids"] == [1]
+        assert len(world.peeks()) == asked
+
+
+class TestWhyARowCouldNotBeJudged:
+    @pytest.mark.parametrize(
+        ("ours", "theirs", "why"),
+        [
+            ([_text(PROSE)],
+             [{**_text(PROSE + b"\r\n"), "answers_": PROSE[:20]}],
+             "copy part 1: not the length the server said it was"),
+            ([_image(_b64(PHOTO))], [_image(_b64(PHOTO) + b"!!")],
+             "copy part 1: base64 that is not clean"),
+            ([_image(_b64(PHOTO) + b"!!")], [_image(_b64(PHOTO))],
+             "gmail part 1: base64 that is not clean"),
+            ([_text(PROSE), _image(PHOTO, encoding="X-UUENCODE")],
+             [_text(PROSE), _image(PHOTO + b"\r\n", encoding="X-UUENCODE")],
+             "gmail part 2: an encoding this cannot read (x-uuencode)"),
+        ],
+    )
+    def test_the_report_says_which_side_and_why(
+        self, world: World, ours: list[Any], theirs: list[Any], why: str
+    ) -> None:
+        changes: dict[str, Any] = {"parts": theirs}
+        short = [p.pop("answers_") for p in theirs if "answers_" in p]
+        if short:
+            changes["answers"] = {"1": short[0]}
+        world.pair(1, parts=ours, copy_changes=changes)
+        preview = world.preview()
+        assert _left_out(preview) == {"body_unknown": 1}
+        assert preview["body_differences"][0]["why"] == why
+        assert preview["body_unknown_why"] == {"1": why}
+        # The same on a second look, remembered or read again.
+        assert world.preview()["body_unknown_why"] == {"1": why}
+
+    def test_a_wrong_length_is_read_again_and_other_reasons_are_remembered(
+        self, world: World
+    ) -> None:
+        world.pair(1, parts=[_text(PROSE)], copy_changes={
+            "parts": [_text(PROSE + b"\r\n")], "answers": {"1": PROSE[:20]},
+        })
+        world.pair(2, parts=[_image(_b64(PHOTO))],
+                   copy_changes={"parts": [_image(_b64(PHOTO) + b"!!")]})
+        world.preview()
+        asked = len(world.peeks())
+        world.preview()
+        assert len(world.peeks()) == asked + 2      # only uid 1 was read again
+
+    def test_every_reason_is_listed_even_past_the_cap_on_details(
+        self, world: World
+    ) -> None:
+        for uid in range(1, ll.BODY_DIFFERENCE_LIMIT + 3):
+            world.pair(uid, parts=[_image(_b64(PHOTO))],
+                       copy_changes={"parts": [_image(_b64(PHOTO) + b"!!")]})
+        preview = world.preview()
+        assert len(preview["body_differences"]) == ll.BODY_DIFFERENCE_LIMIT
+        assert len(preview["body_unknown_why"]) == ll.BODY_DIFFERENCE_LIMIT + 2
+
+    def test_a_plain_difference_needs_no_reason(self, world: World) -> None:
+        world.pair(1, parts=[_text(PROSE)],
+                   copy_changes={"parts": [_text(PROSE + b"more\r\n")]})
+        assert "why" not in world.preview()["body_differences"][0]
