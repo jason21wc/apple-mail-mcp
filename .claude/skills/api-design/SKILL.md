@@ -38,7 +38,7 @@ mark_as_junk(message_id)
 # RIGHT - one CRUD-style update tool with patch semantics
 update_message(message_ids, read_status=True)
 update_message(message_ids, flag_color="red")
-update_message(message_ids, destination_mailbox="Archive", account="Gmail")
+update_message(message_ids, destination_mailbox="Archive", account="Gmail", source_mailbox="INBOX")
 ```
 
 ### Specialized Search Tools

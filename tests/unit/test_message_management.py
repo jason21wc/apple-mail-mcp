@@ -29,7 +29,8 @@ class TestMoveMessages:
         result = connector.move_messages(
             message_ids=["12345"],
             destination_mailbox="Archive",
-            account="Gmail"
+            account="Gmail",
+            source_mailbox="INBOX",
         )
 
         assert result == 1
@@ -47,7 +48,8 @@ class TestMoveMessages:
         result = connector.move_messages(
             message_ids=["12345", "12346", "12347"],
             destination_mailbox="Archive",
-            account="Gmail"
+            account="Gmail",
+            source_mailbox="INBOX",
         )
 
         assert result == 3
@@ -62,7 +64,8 @@ class TestMoveMessages:
         result = connector.move_messages(
             message_ids=["12345"],
             destination_mailbox="Projects/Client Work",
-            account="Gmail"
+            account="Gmail",
+            source_mailbox="INBOX",
         )
 
         assert result == 1
@@ -80,7 +83,8 @@ class TestMoveMessages:
             message_ids=["12345"],
             destination_mailbox="Archive",
             account="Gmail",
-            gmail_mode=True
+            gmail_mode=True,
+            source_mailbox="INBOX",
         )
 
         assert result == 1
@@ -107,7 +111,8 @@ class TestMoveMessages:
             connector.move_messages(
                 message_ids=["12345"],
                 destination_mailbox="NonExistent",
-                account="Gmail"
+                account="Gmail",
+                source_mailbox="INBOX",
             )
 
     @patch.object(AppleMailConnector, "_run_applescript")
@@ -120,9 +125,11 @@ class TestMoveMessages:
             message_ids=["12345"],
             destination_mailbox="Archive",
             account=uuid,
+            source_mailbox="INBOX",
         )
         script = mock_run.call_args[0][0]
         assert f'set accountRef to account id "{uuid}"' in script
+        assert f'my resolveMailbox(account id "{uuid}", "INBOX")' in script
 
     @patch.object(AppleMailConnector, "_run_applescript")
     def test_move_messages_gmail_mode_with_uuid_uses_account_id_clause(
@@ -135,9 +142,11 @@ class TestMoveMessages:
             destination_mailbox="Archive",
             account=uuid,
             gmail_mode=True,
+            source_mailbox="INBOX",
         )
         script = mock_run.call_args[0][0]
         assert f'set accountRef to account id "{uuid}"' in script
+        assert f'my resolveMailbox(account id "{uuid}", "INBOX")' in script
 
 
 class TestFlagMessage:

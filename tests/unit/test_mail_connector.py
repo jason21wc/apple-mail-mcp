@@ -2082,22 +2082,23 @@ class TestAppleMailConnector:
 
     @patch.object(AppleMailConnector, "_run_applescript")
     @patch.object(AppleMailConnector, "_imap_move_messages")
-    def test_update_message_skips_imap_when_source_mailbox_missing(
+    def test_update_message_move_without_source_mailbox_is_refused(
         self,
         mock_imap: MagicMock,
         mock_run_as: MagicMock,
         connector: AppleMailConnector,
     ) -> None:
-        """Move-only without source_mailbox: IMAP can't help (would
-        SEARCH every mailbox per id), fall through to AppleScript."""
+        """Move-only without source_mailbox: refused outright. Neither the
+        IMAP path nor the every-mailbox AppleScript scan is attempted."""
         mock_run_as.return_value = "2"
-        connector.update_message(
-            ["a@x", "b@x"],
-            destination_mailbox="Archive",
-            account="iCloud",
-        )
+        with pytest.raises(ValueError, match="source_mailbox"):
+            connector.update_message(
+                ["a@x", "b@x"],
+                destination_mailbox="Archive",
+                account="iCloud",
+            )
         mock_imap.assert_not_called()
-        mock_run_as.assert_called_once()
+        mock_run_as.assert_not_called()
 
     @patch.object(AppleMailConnector, "_run_applescript")
     @patch.object(AppleMailConnector, "_imap_move_messages")
@@ -4641,7 +4642,9 @@ class TestMessageIdAppleScriptInjection:
         self, mock_run: MagicMock, connector: AppleMailConnector
     ) -> None:
         mock_run.return_value = "1"
-        connector.move_messages(['evil"; foo', "ok"], "Gmail", "Archive")
+        connector.move_messages(
+            ['evil"; foo', "ok"], "Gmail", "Archive", source_mailbox="INBOX"
+        )
         script = mock_run.call_args[0][0]
         assert '"evil\\"; foo"' in script
         assert '"ok"' in script
@@ -4812,17 +4815,28 @@ class TestBulkOpsSourceMailbox:
                 source_mailbox="INBOX",
             )
 
+    @pytest.mark.parametrize("source", [None, "", "   "])
     @patch.object(AppleMailConnector, "_run_applescript")
-    def test_move_messages_no_source_keeps_cross_scan(
-        self, mock_run: MagicMock, connector: AppleMailConnector
+    @patch.object(AppleMailConnector, "_imap_move_messages")
+    def test_move_messages_no_source_is_refused(
+        self,
+        mock_imap: MagicMock,
+        mock_run: MagicMock,
+        connector: AppleMailConnector,
+        source: str | None,
     ) -> None:
+        # A move with a missing or blank source used to scan every mailbox
+        # of every account. It is now refused before any script or IMAP call.
         mock_run.return_value = "1"
-        connector.move_messages(
-            ["abc"], destination_mailbox="Archive", account="Gmail"
-        )
-        script = mock_run.call_args[0][0]
-        assert "repeat with acc in accounts" in script
-        assert "repeat with mb in mailboxes" in script
+        with pytest.raises(ValueError, match="source_mailbox"):
+            connector.move_messages(
+                ["abc"],
+                destination_mailbox="Archive",
+                account="Gmail",
+                source_mailbox=source,
+            )
+        mock_run.assert_not_called()
+        mock_imap.assert_not_called()
 
     @patch.object(AppleMailConnector, "_run_applescript")
     def test_update_message_gmail_move_uses_set_mailbox_not_delete(
@@ -5357,7 +5371,9 @@ class TestNonJsonPathsThreadTimeout:
     def test_move_messages(self, mock_run: MagicMock) -> None:
         connector = AppleMailConnector(timeout=114)
         mock_run.return_value = MagicMock(returncode=0, stdout="1", stderr="")
-        connector.move_messages(["123"], "Archive", "TestAcct")
+        connector.move_messages(
+            ["123"], "Archive", "TestAcct", source_mailbox="INBOX"
+        )
         script = self._script_from(mock_run)
         assert "with timeout of 114 seconds" in script
         assert script.index("on resolveMailbox") < script.index("with timeout")
@@ -10203,11 +10219,15 @@ class TestScopedBulkResolution:
         run.assert_not_called()
         imap.return_value.locate_message.assert_called_once_with("a@example.com", mailbox="Archive")
 
-    def test_move_account_without_source_keeps_legacy_cross_account_resolution(self):
+    def test_move_account_without_source_is_refused_before_any_resolution(self):
         c = AppleMailConnector()
         with (
             patch.object(c, "find_message_by_message_id", return_value="123") as find,
-            patch.object(c, "_run_applescript", return_value="1"),
+            patch.object(c, "_run_applescript", return_value="1") as run,
+            patch.object(c, "_imap_move_messages") as imap_move,
         ):
-            assert c.move_messages(["a@example.com"], "Archive", account="Destination") == 1
-        find.assert_called_once_with("a@example.com")
+            with pytest.raises(ValueError, match="source_mailbox"):
+                c.move_messages(["a@example.com"], "Archive", account="Destination")
+        find.assert_not_called()
+        run.assert_not_called()
+        imap_move.assert_not_called()

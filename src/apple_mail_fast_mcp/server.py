@@ -23,6 +23,7 @@ from pydantic import BeforeValidator
 from . import (
     attachment_exports,
     build_info,
+    cross_account_filing,
     label_lists,
     query_moves,
     search_summary,
@@ -1664,6 +1665,145 @@ def get_messages(
         }
 
 
+def _move_scope_error(
+    *,
+    destination_mailbox: str | None,
+    account: str | None,
+    source_mailbox: str | None,
+    source_account: str | None,
+) -> dict[str, Any] | None:
+    """Refuse a move that does not say where the message is now."""
+    problem = None
+    if source_account is not None and destination_mailbox is None:
+        problem = "source_account is only for a move: pass destination_mailbox too."
+    elif destination_mailbox is not None and account is None:
+        problem = "account is required when destination_mailbox is set."
+    elif destination_mailbox is not None and not (
+        source_mailbox and source_mailbox.strip()
+    ):
+        problem = (
+            "A move needs source_mailbox: the mailbox the messages are in "
+            "now. If they are in a different account from the destination, "
+            "pass source_account as well. (A move without a source used to "
+            "search every mailbox of every account, which froze Mail and "
+            "could leave a message half-moved.)"
+        )
+    if problem is None:
+        return None
+    return {"success": False, "error": problem, "error_type": "validation_error"}
+
+
+def _update_message_gate(
+    *,
+    destination_mailbox: str | None,
+    account: str | None,
+    source_mailbox: str | None,
+    source_account: str | None,
+) -> dict[str, Any] | None:
+    """Test-mode boundary for both accounts, then the move-scope rule."""
+    safety_err = check_test_mode_safety(
+        "update_message", account=account, source_mailbox=source_mailbox
+    )
+    if safety_err is None and source_account is not None:
+        # The source is mutated too (the original is taken out of its
+        # folder), so it is held to the same test-mode boundary.
+        safety_err = check_test_mode_safety(
+            "update_message", account=source_account, source_mailbox=source_mailbox
+        )
+    if safety_err:
+        return safety_err
+    return _move_scope_error(
+        destination_mailbox=destination_mailbox,
+        account=account,
+        source_mailbox=source_mailbox,
+        source_account=source_account,
+    )
+
+
+_FILING_INCOMPLETE = frozenset({
+    cross_account_filing.NOT_VISIBLE,
+    cross_account_filing.NOT_FOUND,
+    cross_account_filing.FAILED,
+    cross_account_filing.UNKNOWN,
+    cross_account_filing.NOT_ATTEMPTED,
+})
+_FILING_CONFIRMED = frozenset({
+    cross_account_filing.FILED,
+    cross_account_filing.ALREADY,
+    cross_account_filing.NOT_REMOVED,
+})
+
+
+async def _file_across_accounts(
+    message_ids: list[str],
+    *,
+    source_account: str,
+    source_mailbox: str,
+    account: str,
+    destination_mailbox: str,
+    also_changes_state: bool = False,
+) -> dict[str, Any]:
+    """Run the copy-confirm-release filing and shape its per-message result."""
+    if also_changes_state:
+        return {
+            "success": False,
+            "error": (
+                "Filing into another account cannot be combined with a read "
+                "or flag change. File first, then change the flag in a "
+                "second call."
+            ),
+            "error_type": "validation_error",
+        }
+    result = await asyncio.to_thread(
+        cross_account_filing.file_messages,
+        mail,
+        message_ids,
+        source_account=source_account,
+        source_mailbox=source_mailbox,
+        account=account,
+        destination_mailbox=destination_mailbox,
+    )
+    counts: dict[str, int] = result["counts"]
+    confirmed = sum(n for state, n in counts.items() if state in _FILING_CONFIRMED)
+    incomplete = sum(n for state, n in counts.items() if state in _FILING_INCOMPLETE)
+    response: dict[str, Any] = {
+        "success": incomplete == 0,
+        "updated": confirmed,
+        "requested": len(message_ids),
+        "outcomes": result["outcomes"],
+        "counts": counts,
+    }
+    if incomplete:
+        response["error"] = (
+            f"{incomplete} of {len(message_ids)} message(s) were not confirmed "
+            f"in {destination_mailbox!r}; see outcomes. Originals of those "
+            f"were not touched."
+        )
+        response["error_type"] = "partial_filing"
+    left = counts.get(cross_account_filing.NOT_REMOVED, 0)
+    if left:
+        response["note"] = (
+            f"{left} message(s) are confirmed in {destination_mailbox!r} but "
+            f"their originals are still in {source_mailbox!r}; each outcome's "
+            "detail says why."
+        )
+    try:
+        operation_logger.log_operation(
+            "update_message",
+            {
+                "count": len(message_ids),
+                "destination_mailbox": destination_mailbox,
+                "source_account": source_account,
+                "source_mailbox": source_mailbox,
+                "counts": counts,
+            },
+            "success" if incomplete == 0 else "failure",
+        )
+    except Exception as exc:  # a logging fault must not hide what happened
+        response["audit_log_error"] = str(exc)
+    return response
+
+
 @_tool(
     {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True, "idempotentHint": True},
     mutating=True,
@@ -1677,11 +1817,28 @@ async def update_message(
     account: str | None = None,
     source_mailbox: str | None = None,
     gmail_mode: bool = False,
+    source_account: str | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """
     Update one or more messages: change read state, flag, and/or move,
     in one atomic call (#135).
+
+    **A move must say where the message is now.** Pass `source_mailbox`
+    with every `destination_mailbox`; a move without it is refused (it used
+    to search every mailbox of every account, which froze Mail and could
+    leave a message half-moved).
+
+    **Filing into another account** (for example from a work inbox into an
+    iCloud folder): pass `source_account` + `source_mailbox` for where the
+    message is, and `account` + `destination_mailbox` for where it goes.
+    Each message is copied, the copy is confirmed on the destination's
+    server, and only then is the original taken out of the source folder.
+    On a Gmail-hosted source that removes the folder's label and the message
+    stays in All Mail; on any other source the original is left in place.
+    The result lists one outcome per message (see Returns). Needs IMAP set
+    up for the destination account. Cannot be combined with a read or flag
+    change in the same call.
 
     Patch semantics — caller specifies only the fields to change. All
     specified mutations apply in a single AppleScript pass via the
@@ -1707,8 +1864,9 @@ async def update_message(
             `source_mailbox` for narrow-path optimization.
         source_mailbox: Source mailbox name. With `account`, narrows the
             AppleScript scan to one mailbox (O(N) instead of cross-scan).
-            Required for reliable Gmail moves (the move is verified against
-            the source).
+            Required for every move.
+        source_account: Account the messages are in now, when it is not
+            `account`. Requires `source_mailbox` and `destination_mailbox`.
         gmail_mode: **Deprecated and ignored (#364).** Previously selected a
             copy+delete strategy that silently routed Gmail moves through
             Trash and lost the message. The move strategy is now chosen
@@ -1721,7 +1879,37 @@ async def update_message(
     Returns:
         Dictionary with `updated` (int count) and `requested` (input count).
 
+        When filing into another account it also has `outcomes`, one per
+        message in order, each with a `state`:
+        `filed` (copy confirmed on the destination's server, original out
+        of the source folder), `already_in_destination` (no second copy
+        made), `filed_source_not_removed` (copy confirmed, original still in
+        the source folder; `detail` says why), `copied_not_visible_yet`
+        (Mail accepted the copy but the server does not show it yet; the
+        original is untouched; call again later, do not copy it another
+        way), `not_found_in_source`, `failed` (Mail refused the copy and
+        the server does not show it; original untouched), `unknown` (a
+        server could not be checked, Mail did not answer in time, or the
+        message has no Message-ID; nothing is assumed, the original is
+        untouched, and after a timeout the copy may still arrive),
+        `not_attempted` (the call ran out of time before starting it; call
+        again with it). `counts` totals the states. `updated` counts
+        messages confirmed in the destination. `success` is false when any
+        message is `copied_not_visible_yet`, `not_found_in_source`,
+        `failed`, `unknown` or `not_attempted`. A `note` says how many
+        originals were left in the source folder. Each state is the
+        servers' answer at that moment. Arrival is confirmed by Message-ID
+        only: a different message with the same Message-ID already in the
+        destination mailbox counts as already there.
+
     Example:
+        >>> # File from a work inbox into an iCloud folder:
+        >>> update_message(
+        ...     ["abc@example.com"], destination_mailbox="Deals/Open",
+        ...     account="iCloud", source_account="Work",
+        ...     source_mailbox="INBOX",
+        ... )
+
         >>> # Mark read + move to Archive in one call:
         >>> update_message(
         ...     ["12345"], read_status=True,
@@ -1758,11 +1946,14 @@ async def update_message(
         # Called UNCONDITIONALLY: an omitted account is the broad path, which
         # targets every configured account. Gating only when account is set
         # let exactly that case through in test mode.
-        safety_err = check_test_mode_safety(
-            "update_message", account=account, source_mailbox=source_mailbox
+        gate_err = _update_message_gate(
+            destination_mailbox=destination_mailbox,
+            account=account,
+            source_mailbox=source_mailbox,
+            source_account=source_account,
         )
-        if safety_err:
-            return safety_err
+        if gate_err:
+            return gate_err
 
         rate_err = check_rate_limit("update_message", {"count": len(message_ids)})
         if rate_err:
@@ -1805,6 +1996,22 @@ async def update_message(
             f"(read={read_status}, flagged={flagged}, color={flag_color}, "
             f"dest={destination_mailbox})"
         )
+
+        if (
+            source_account is not None
+            and account is not None
+            and not cross_account_filing.same_account(mail, source_account, account)
+        ):
+            return await _file_across_accounts(
+                message_ids,
+                source_account=source_account,
+                source_mailbox=cast(str, source_mailbox),
+                account=account,
+                destination_mailbox=cast(str, destination_mailbox),
+                also_changes_state=not (
+                    read_status is None and flagged is None and flag_color is None
+                ),
+            )
 
         count = mail.update_message(
             message_ids,

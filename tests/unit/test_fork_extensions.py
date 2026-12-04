@@ -615,7 +615,11 @@ class TestConsequenceGating:
         ) as elicit:
             elicit.return_value = {"success": False, "error_type": "cancelled"}
             result = await update_message(
-                ["1", "2"], destination_mailbox="Trash", ctx=None
+                ["1", "2"],
+                destination_mailbox="Trash",
+                account="Gmail",
+                source_mailbox="INBOX",
+                ctx=None,
             )
 
         assert elicit.called, "a bulk move to Trash was not confirmed"
@@ -636,7 +640,13 @@ class TestConsequenceGating:
             new_callable=AsyncMock,
         ) as elicit:
             elicit.return_value = {"success": False, "error_type": "cancelled"}
-            await update_message(["1"], destination_mailbox=mailbox, ctx=None)
+            await update_message(
+                ["1"],
+                destination_mailbox=mailbox,
+                account="Gmail",
+                source_mailbox="INBOX",
+                ctx=None,
+            )
 
         assert elicit.called, f"move to {mailbox!r} was not treated as a delete"
 
@@ -652,7 +662,11 @@ class TestConsequenceGating:
             new_callable=AsyncMock,
         ) as elicit:
             result = await update_message(
-                ["1"], destination_mailbox="Archive", ctx=None
+                ["1"],
+                destination_mailbox="Archive",
+                account="Gmail",
+                source_mailbox="INBOX",
+                ctx=None,
             )
 
         assert not elicit.called
