@@ -518,6 +518,8 @@ The response carries `outcomes`, one per ID in order, each with a `state`:
 
 Requirements and limits: IMAP must be set up for the destination account (arrivals are confirmed there); RFC Message-IDs also need IMAP on the source account. It cannot be combined with a read or flag change in the same call. In test mode both accounts must be the test account. Two account names that are the same server login are refused; use an ordinary move.
 
+Slow copies: when Mail has been asked for a copy and the server does not show it yet (`copied_not_visible_yet`, or `unknown` after a timeout), the same message is not copied into that mailbox again for 15 minutes; a call in that time only looks for it. This stops a slow upload from leaving two copies. The record is in memory and is lost when the server restarts. One message can take longer than a client waits (two scripts of up to 60 seconds each, plus the wait for the server); the work still finishes safely, and calling again reports where the message stands.
+
 What it does not check: arrival is confirmed by Message-ID alone, not by comparing content, so a different message that carries the same Message-ID and is already in the destination mailbox is reported `already_in_destination`. A message with no Message-ID is never copied (`unknown`), because its arrival could not be confirmed. The original is released only when exactly one message in the source folder carries the Message-ID and Gmail's own id matches exactly one message in All Mail; otherwise it is left.
 
 **Patch semantics:** caller specifies only the fields they want changed. At least one field parameter must be set; otherwise returns `validation_error`.

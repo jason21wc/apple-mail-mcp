@@ -1898,7 +1898,9 @@ async def update_message(
         message is `copied_not_visible_yet`, `not_found_in_source`,
         `failed`, `unknown` or `not_attempted`. A `note` says how many
         originals were left in the source folder. Each state is the
-        servers' answer at that moment. Arrival is confirmed by Message-ID
+        servers' answer at that moment. A copy Mail was asked for that the
+        server does not show yet is not requested again for 15 minutes, so
+        calling again is safe. Arrival is confirmed by Message-ID
         only: a different message with the same Message-ID already in the
         destination mailbox counts as already there.
 

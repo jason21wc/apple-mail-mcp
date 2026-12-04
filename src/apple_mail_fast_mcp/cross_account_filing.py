@@ -23,6 +23,7 @@ moment.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable
@@ -32,6 +33,7 @@ from .exceptions import (
     MailAnchorLookupIncompleteError,
     MailError,
     MailImapRequiredError,
+    MailKeychainEntryNotFoundError,
     MailMailboxNotFoundError,
 )
 from .imap_connector import ImapConnector, _bracket_message_id, _reject_control_chars
@@ -55,6 +57,12 @@ CONFIRM_WAIT_SECONDS = 2.0
 # its answer while it is still listening. The rest are reported
 # ``not_attempted``; calling again carries on.
 TIME_BUDGET_SECONDS = 40.0
+
+# After Mail has been asked for a copy that the server does not show yet,
+# the same message is not copied into the same mailbox again for this long.
+# A large message can take longer to upload than one call waits; copying it
+# again on the retry would leave two.
+COPY_HOLD_SECONDS = 900.0
 
 FILED = "filed"
 ALREADY = "already_in_destination"
@@ -99,6 +107,55 @@ _LOOKUP_FAILED: tuple[type[Exception], ...] = (MailError, *_CHECK_FAILED)
 Connect = Callable[[Any, str], Any]
 
 
+class CopyRequests:
+    """Copies Mail was asked for and no server has shown yet (in memory)."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._asked: dict[tuple[str, str, str], float] = {}
+
+    def age(self, key: tuple[str, str, str]) -> float | None:
+        """Seconds since the copy was asked for, while it is still held."""
+        with self._lock:
+            asked = self._asked.get(key)
+            if asked is None:
+                return None
+            age = self._clock() - asked
+            if age >= COPY_HOLD_SECONDS:
+                del self._asked[key]
+                return None
+            return age
+
+    def note(self, key: tuple[str, str, str]) -> None:
+        with self._lock:
+            now = self._clock()
+            for old in [k for k, at in self._asked.items() if now - at >= COPY_HOLD_SECONDS]:
+                del self._asked[old]
+            self._asked[key] = now
+
+    def clear(self, key: tuple[str, str, str]) -> None:
+        with self._lock:
+            self._asked.pop(key, None)
+
+
+_COPY_REQUESTS = CopyRequests()
+
+
+def _identity(host: str, login: str) -> tuple[str, str]:
+    """One server login, however it is spelled.
+
+    Gmail answers on two host names and two domains, and ignores dots in
+    the part before the @.
+    """
+    host = host.strip().casefold().replace("googlemail.com", "gmail.com")
+    login = login.strip().casefold()
+    local, at, domain = login.rpartition("@")
+    if at and domain in ("gmail.com", "googlemail.com"):
+        login = f"{local.replace('.', '')}@gmail.com"
+    return host, login
+
+
 def connector_for(mail: Any, account: str) -> ImapConnector:
     """An IMAP connector for ``account``; refuses when IMAP is not set up."""
     host, port, email = mail._resolve_imap_config(account)
@@ -127,9 +184,7 @@ def same_account(mail: Any, one: str, other: str) -> bool:
         return False
     if not (first[0] and first[2] and second[0] and second[2]):
         return False
-    return (first[0].casefold(), first[2].casefold()) == (
-        second[0].casefold(), second[2].casefold(),
-    )
+    return _identity(first[0], first[2]) == _identity(second[0], second[2])
 
 
 def _present(connector: Any, mailbox: str, rfc_id: str) -> bool:
@@ -300,9 +355,15 @@ def _is_number(text: str) -> bool:
     return text.isascii() and text.isdigit()
 
 
+def _timed_out(script_error: str) -> bool:
+    """Whether Mail was cut off, by this server's timer or by its own."""
+    text = script_error.lower()
+    return any(sign in text for sign in ("timeout", "timed out", "-1712"))
+
+
 def _not_arrived(script_error: str) -> tuple[str, str]:
     """State and wording for a copy the destination's server does not show."""
-    if script_error and "timeout" in script_error.lower():
+    if _timed_out(script_error):
         # Mail may still finish a copy after the script is cut off.
         return UNKNOWN, (
             f"Mail did not answer in time ({script_error}). The copy "
@@ -323,10 +384,71 @@ def _not_arrived(script_error: str) -> tuple[str, str]:
     )
 
 
+def _copy_and_confirm(
+    mail: Any, rfc_id: str, internal: str | None, *, source_account: str,
+    source_mailbox: str, account: str, destination_mailbox: str,
+    destination: Any, wait: Callable[[float], None], requests: CopyRequests,
+) -> tuple[str, str] | None:
+    """Copy one message and wait for the server to show it.
+
+    None means the copy is confirmed. Otherwise the state and wording to
+    report; the original has not been touched.
+    """
+    key = (account.strip().casefold(), destination_mailbox, rfc_id)
+    script_error = ""
+    held = requests.age(key)
+    if held is None:
+        if internal is None:
+            try:
+                internal = mail.find_message_by_message_id(
+                    rfc_id, account=source_account, source_mailbox=source_mailbox
+                )
+            except _LOOKUP_FAILED as exc:
+                return UNKNOWN, f"The source could not be checked; nothing was copied ({exc})."
+            if internal is None:
+                return NOT_FOUND, ""
+            if not _is_number(str(internal)):
+                return UNKNOWN, "Mail returned an id that is not a number; nothing was copied."
+        try:
+            answer = _copy(
+                mail, str(internal), source_account=source_account,
+                source_mailbox=source_mailbox, account=account,
+                destination_mailbox=destination_mailbox,
+            )
+        except MailError as exc:
+            # The copy may or may not have gone through. The server decides.
+            answer, script_error = "", str(exc)
+        if answer == _NOT_THERE:
+            return NOT_FOUND, ""
+        if not script_error or _timed_out(script_error):
+            requests.note(key)
+
+    try:
+        arrived = _await_arrival(destination, destination_mailbox, rfc_id, wait)
+    except _CHECK_FAILED as exc:
+        return UNKNOWN, (
+            "A copy was requested, but the destination could not be checked "
+            f"afterwards ({type(exc).__name__}: {exc}). The original was not "
+            "touched. Call again later; a copy that arrived is not made twice."
+        )
+    if arrived:
+        requests.clear(key)
+        return None
+    if held is not None:
+        return NOT_VISIBLE, (
+            f"A copy was requested {int(held)} seconds ago and the "
+            "destination's server still does not show it. It was not copied "
+            "again, so that a slow upload cannot leave two. The original was "
+            f"not touched. Call again later; after {int(COPY_HOLD_SECONDS // 60)} "
+            "minutes without it showing, a new copy is made."
+        )
+    return _not_arrived(script_error)
+
+
 def _file_one(
     mail: Any, given: str, *, source_account: str, source_mailbox: str,
     account: str, destination_mailbox: str, destination: Any,
-    connect: Connect, wait: Callable[[float], None],
+    connect: Connect, wait: Callable[[float], None], requests: CopyRequests,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {"message_id": given}
 
@@ -370,41 +492,14 @@ def _file_one(
         ))
 
     if not already:
-        if internal is None:
-            try:
-                internal = mail.find_message_by_message_id(
-                    rfc_id, account=source_account, source_mailbox=source_mailbox
-                )
-            except _LOOKUP_FAILED as exc:
-                return done(UNKNOWN, f"The source could not be checked; nothing was copied ({exc}).")
-            if internal is None:
-                return done(NOT_FOUND)
-            if not _is_number(str(internal)):
-                return done(UNKNOWN, "Mail returned an id that is not a number; nothing was copied.")
-
-        script_error = ""
-        try:
-            answer = _copy(
-                mail, str(internal), source_account=source_account,
-                source_mailbox=source_mailbox, account=account,
-                destination_mailbox=destination_mailbox,
-            )
-        except MailError as exc:
-            # The copy may or may not have gone through. The server decides.
-            answer, script_error = "", str(exc)
-        if answer == _NOT_THERE:
-            return done(NOT_FOUND)
-
-        try:
-            arrived = _await_arrival(destination, destination_mailbox, rfc_id, wait)
-        except _CHECK_FAILED as exc:
-            return done(UNKNOWN, (
-                "A copy was requested, but the destination could not be checked "
-                f"afterwards ({type(exc).__name__}: {exc}). The original was not "
-                "touched. Call again later; a copy that arrived is not made twice."
-            ))
-        if not arrived:
-            return done(*_not_arrived(script_error))
+        stopped = _copy_and_confirm(
+            mail, rfc_id, internal, source_account=source_account,
+            source_mailbox=source_mailbox, account=account,
+            destination_mailbox=destination_mailbox, destination=destination,
+            wait=wait, requests=requests,
+        )
+        if stopped is not None:
+            return done(*stopped)
 
     released, why = _release_original(mail, rfc_id, source_account, source_mailbox, connect)
     if released == _LEFT:
@@ -417,7 +512,7 @@ def _server_identity(connector: Any) -> tuple[str, str] | None:
     login = getattr(connector, "_email", None)
     if not (isinstance(host, str) and isinstance(login, str) and host and login):
         return None
-    return host.casefold(), login.casefold()
+    return _identity(host, login)
 
 
 def _refuse_one_account(
@@ -431,8 +526,14 @@ def _refuse_one_account(
     """
     try:
         source = connect(mail, source_account)
-    except Exception:
-        return  # no IMAP for the source: nothing is ever removed from it
+    except (MailImapRequiredError, MailKeychainEntryNotFoundError):
+        # No IMAP for the source, so nothing is ever removed from it.
+        return
+    except Exception as exc:
+        raise MailImapRequiredError(
+            f"Could not check whether {source_account!r} and {account!r} are "
+            f"one account, so nothing was copied ({type(exc).__name__}: {exc})."
+        ) from exc
     one, other = _server_identity(source), _server_identity(destination)
     if one is not None and one == other:
         raise ValueError(
@@ -453,6 +554,7 @@ def file_messages(
     wait: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     time_budget: float = TIME_BUDGET_SECONDS,
+    requests: CopyRequests | None = None,
 ) -> dict[str, Any]:
     """File each message into ``destination_mailbox`` of ``account``.
 
@@ -484,6 +586,8 @@ def file_messages(
             f"Mailbox {destination_mailbox!r} does not exist in {account!r}."
         )
 
+    if requests is None:
+        requests = _COPY_REQUESTS
     started = clock()
     outcomes: list[dict[str, Any]] = []
     for position, given in enumerate(message_ids):
@@ -499,7 +603,7 @@ def file_messages(
                 mail, given, source_account=source_account,
                 source_mailbox=source_mailbox, account=account,
                 destination_mailbox=destination_mailbox, destination=destination,
-                connect=connect, wait=wait,
+                connect=connect, wait=wait, requests=requests,
             )
         except Exception as exc:  # one message's fault must not lose the rest
             row = {

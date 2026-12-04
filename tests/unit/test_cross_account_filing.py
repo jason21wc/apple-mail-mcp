@@ -187,6 +187,8 @@ class World:
         self.read_answers: dict[str, str] = {}
         self.now = 0.0
         self.seconds_per_message = 0.0
+        self.wall = 0.0
+        self.requests = filing.CopyRequests(clock=lambda: self.wall)
         self.unreadable: set[str] = set()
         self.lookups: list[tuple[str, str, str]] = []
         self.no_imap: set[str] = set()
@@ -209,6 +211,7 @@ class World:
             connect=self.connect,
             wait=self.waits.append,
             clock=self.clock,
+            requests=self.requests,
         )
 
     def clock(self) -> float:
@@ -292,6 +295,59 @@ class TestNothingIsGuessed:
         assert "timeout" in result["outcomes"][1]["detail"]
         assert world.place("b@x") == (True, False, True)
         assert result["counts"] == {"filed": 2, "unknown": 1}
+
+    @pytest.mark.parametrize("behaviour", ["accepted_only", "timeout"])
+    def test_a_retry_before_a_slow_copy_lands_does_not_copy_again(
+        self, behaviour: str
+    ) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = behaviour
+        world.file(["a@x"])
+        world.wall += 120
+        result = world.file(["a@x"])
+        assert _states(result) == ["copied_not_visible_yet"]
+        assert "120 seconds ago" in result["outcomes"][0]["detail"]
+        assert len(world.copies()) == 1
+        # The slow upload lands: the next call confirms it and finishes.
+        world.servers[ICLOUD].folders[DEST].append("a@x")
+        assert _states(world.file(["a@x"])) == ["already_in_destination"]
+        assert len(world.copies()) == 1
+        assert world.place("a@x") == (False, True, True)
+
+    def test_a_held_copy_that_shows_during_the_wait_is_filed(self) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "accepted_only"
+        world.file(["a@x"])
+        arrive = world.waits.append
+
+        def wait(seconds: float) -> None:
+            arrive(seconds)
+            world.servers[ICLOUD].folders[DEST].append("a@x")
+
+        world.waits = type("W", (), {"append": staticmethod(wait)})()  # type: ignore[assignment]
+        assert _states(world.file(["a@x"])) == ["filed"]
+        assert len(world.copies()) == 1
+
+    def test_after_the_hold_a_new_copy_is_made(self) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "accepted_only"
+        world.file(["a@x"])
+        world.wall += filing.COPY_HOLD_SECONDS
+        world.file(["a@x"])
+        assert len(world.copies()) == 2
+
+    def test_a_refused_copy_is_not_held(self) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "error"
+        world.file(["a@x"])
+        del world.copy_behaviour["a@x"]
+        assert _states(world.file(["a@x"])) == ["filed"]
+
+    @pytest.mark.parametrize(
+        "text", ["AppleEvent timed out. (-1712)", "error -1712", "Script execution timeout"]
+    )
+    def test_mails_own_timeout_is_unknown_too(self, text: str) -> None:
+        assert filing._not_arrived(text)[0] == filing.UNKNOWN
 
     def test_a_definite_script_error_is_failed(self) -> None:
         world = World(["a@x"])
@@ -466,6 +522,44 @@ class TestTheOriginal:
         result = world.file(["100"])
         assert _states(result) == ["filed_source_not_removed"]
         assert world.place("a@x") == (True, True, True)
+
+    def test_when_the_accounts_cannot_be_compared_nothing_is_copied(self) -> None:
+        world = World(["a@x"])
+        original = world.connect
+
+        def connect(mail: Any, account: str) -> Any:
+            if account == GMAIL:
+                raise OSError("keychain busy")
+            return original(mail, account)
+
+        world.connect = connect  # type: ignore[method-assign]
+        with pytest.raises(MailImapRequiredError, match="one account"):
+            world.file(["a@x"])
+        assert world.mail.scripts == []
+
+    @pytest.mark.parametrize(
+        ("host", "login"),
+        [
+            ("imap.googlemail.com", "me@x"),
+            ("IMAP.GMAIL.COM", "ME@X"),
+        ],
+    )
+    def test_one_gmail_login_spelled_two_ways_is_refused(
+        self, host: str, login: str
+    ) -> None:
+        world = World(["a@x"])
+        world.servers[ICLOUD].host = host
+        world.servers[ICLOUD].login = login
+        with pytest.raises(ValueError, match="same account"):
+            world.file(["a@x"])
+
+    def test_gmail_ignores_dots_and_its_second_domain(self) -> None:
+        assert filing._identity("imap.gmail.com", "j.doe@googlemail.com") == (
+            filing._identity("imap.googlemail.com", "jdoe@gmail.com")
+        )
+        assert filing._identity("imap.x.com", "j.doe@x.com") != (
+            filing._identity("imap.x.com", "jdoe@x.com")
+        )
 
     def test_two_messages_with_one_message_id_are_both_left(self) -> None:
         world = World(["a@x"])
