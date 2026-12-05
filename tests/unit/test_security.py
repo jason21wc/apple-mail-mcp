@@ -261,6 +261,7 @@ class TestCheckRateLimit:
             "preview_move_by_query", "commit_move_by_query",
             "preview_attachment_export", "commit_attachment_export",
             "preview_add_label", "commit_add_label",
+            "preview_move_by_list", "commit_move_by_list",
             "create_draft", "update_draft", "delete_draft",
             "delete_rule", "create_rule", "update_rule",
             "list_templates", "get_template", "save_template",

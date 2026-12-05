@@ -143,6 +143,10 @@ OPERATION_TIERS: dict[str, str] = {
     # bounded STORE per call.
     "preview_add_label": "expensive_ops",
     "commit_add_label": "expensive_ops",
+    # Move a listed set of duplicates (fork-local): bounded reads / bounded
+    # MOVE per call.
+    "preview_move_by_list": "expensive_ops",
+    "commit_move_by_list": "expensive_ops",
     "create_mailbox": "expensive_ops",
     "update_mailbox": "expensive_ops",
     "delete_mailbox": "expensive_ops",
@@ -437,6 +441,8 @@ ACCOUNT_GATED_OPERATIONS = {
     "commit_attachment_export",
     "preview_add_label",
     "commit_add_label",
+    "preview_move_by_list",
+    "commit_move_by_list",
 }
 
 SEND_OPERATIONS = {

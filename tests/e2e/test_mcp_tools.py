@@ -33,6 +33,9 @@ from tests.unit.test_label_lists import SOURCE as LABEL_SOURCE
 from tests.unit.test_label_lists import World as LabelWorld
 from tests.unit.test_label_lists import _line as _label_line
 from tests.unit.test_label_lists import _write as _write_label_list
+from tests.unit.test_list_moves import ACCOUNT as LIST_MOVE_ACCOUNT
+from tests.unit.test_list_moves import DEST as LIST_MOVE_DEST
+from tests.unit.test_list_moves import World as ListMoveWorld
 from tests.unit.test_query_moves import FakeConnector, _client
 
 pytestmark = pytest.mark.e2e
@@ -63,6 +66,9 @@ EXPECTED_TOOLS = {
     # Add a Gmail label to a listed set (fork-local)
     "preview_add_label",
     "commit_add_label",
+    # Move a listed set of duplicates (fork-local)
+    "preview_move_by_list",
+    "commit_move_by_list",
     "save_attachments",
     "create_mailbox",
     "update_mailbox",
@@ -141,6 +147,11 @@ class TestToolRegistration:
                 {"account", "source_mailbox", "label", "list_file"},
             ),
             ("commit_add_label", {"preview_id", "max_count"}),
+            (
+                "preview_move_by_list",
+                {"account", "list_file", "destination_mailbox"},
+            ),
+            ("commit_move_by_list", {"preview_id", "max_count"}),
             ("delete_draft", {"draft_id"}),
         ],
     )
@@ -173,6 +184,9 @@ _EXPORT_PREVIEW_ID = "__EXPORT_PREVIEW_ID__"
 # And for the label tools (``label_preview_id`` fixture), plus its list file.
 _LABEL_PREVIEW_ID = "__LABEL_PREVIEW_ID__"
 _LABEL_LIST = "__LABEL_LIST__"
+# And for the list-move tools (``list_move_preview_id`` fixture).
+_LIST_MOVE_PREVIEW_ID = "__LIST_MOVE_PREVIEW_ID__"
+_LIST_MOVE_LIST = "__LIST_MOVE_LIST__"
 
 
 # (tool_name, call_args, connector_method, connector_return_value)
@@ -295,6 +309,22 @@ INVOCATION_CASES: list[tuple[str, dict[str, Any], str | None, Any]] = [
     (
         "commit_add_label",
         {"preview_id": _LABEL_PREVIEW_ID, "max_count": 10},
+        None,
+        None,
+    ),
+    (
+        "preview_move_by_list",
+        {
+            "account": LIST_MOVE_ACCOUNT,
+            "list_file": _LIST_MOVE_LIST,
+            "destination_mailbox": LIST_MOVE_DEST,
+        },
+        None,
+        None,
+    ),
+    (
+        "commit_move_by_list",
+        {"preview_id": _LIST_MOVE_PREVIEW_ID, "max_count": 10},
         None,
         None,
     ),
@@ -439,6 +469,27 @@ class TestToolInvocation:
         )
         return str(preview["preview_id"])
 
+    @pytest.fixture
+    def list_move_preview_id(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, query_move_preview_id: str
+    ) -> str:
+        """Back the list-move tools with a small fake IMAP server holding two
+        duplicate pairs, write their list file, and seed one preview. Other
+        accounts keep the query-move fixture's connector."""
+        home = tmp_path / "list_move"
+        home.mkdir()
+        world = ListMoveWorld(home, [(1, 2), (3, 4)])
+        earlier = query_moves.connector_for
+        monkeypatch.setattr(
+            query_moves, "connector_for",
+            lambda mail, account: (
+                world.connector if account == LIST_MOVE_ACCOUNT
+                else earlier(mail, account)
+            ),
+        )
+        monkeypatch.setattr(server, "_list_move_store", world.store)
+        return str(world.preview()["preview_id"])
+
     @pytest.mark.parametrize(
         "tool_name,call_args,connector_method,connector_return",
         INVOCATION_CASES,
@@ -455,6 +506,7 @@ class TestToolInvocation:
         query_move_preview_id: str,
         export_preview_id: str,
         label_preview_id: str,
+        list_move_preview_id: str,
     ) -> None:
         mock_mail.max_attachment_bytes = 100 * 1024 * 1024
         # Materialize tmp_path-dependent sentinels. save_attachments requires
@@ -473,6 +525,11 @@ class TestToolInvocation:
                 resolved_args[key] = label_preview_id
             elif value == _LABEL_LIST:
                 resolved_args[key] = str(tmp_path / "pairs.csv")
+            elif value == _LIST_MOVE_PREVIEW_ID:
+                resolved_args[key] = list_move_preview_id
+            elif value == _LIST_MOVE_LIST:
+                # Written by the fixture's own preview.
+                resolved_args[key] = str(tmp_path / "list_move" / "list.csv")
             elif isinstance(value, list) and _TMP_FILE in value:
                 tmp_file.write_text("dummy")
                 resolved_args[key] = [
@@ -525,6 +582,13 @@ class TestToolInvocation:
             assert result.structured_content["preview_id"]
         elif tool_name == "commit_add_label":
             assert result.structured_content["labelled"] == 1
+            assert result.structured_content["outcome"] == "complete"
+        elif tool_name == "preview_move_by_list":
+            assert result.structured_content["to_move"] == 2
+            assert result.structured_content["preview_id"]
+            assert result.structured_content["content_is_untrusted"] is True
+        elif tool_name == "commit_move_by_list":
+            assert result.structured_content["moved"] == 2
             assert result.structured_content["outcome"] == "complete"
         elif tool_name == "list_templates":
             assert result.structured_content["templates"] == [

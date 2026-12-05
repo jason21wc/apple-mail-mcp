@@ -19,8 +19,8 @@ Every tool ships with the per-tool annotations the MCP 2025-03 spec defines so h
 
 **Classification:**
 
-- **Read-only:** `list_accounts`, `list_mailboxes`, `list_rules`, `list_templates`, `search_messages`, `get_messages`, `get_thread`, `get_statistics`, `preview_move_by_query`, `preview_attachment_export`, `preview_add_label`, `get_attachment_content`, `get_template`, `render_template`. All have `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`.
-- **Mutating destructive:** `update_message`, `update_mailbox`, `update_rule`, `update_draft`, `delete_draft`, `delete_mailbox`, `delete_messages`, `delete_rule`, `delete_template`, `save_attachments`, `save_template`, `commit_move_by_query`, `commit_attachment_export`. All have `destructiveHint=true`, and `idempotentHint=true` except `commit_move_by_query` and `commit_attachment_export` (each call works through the next slice of a preview). `save_attachments`, `save_template` and `commit_attachment_export` are here because an overwrite option can replace files the caller did not create — the annotation describes capability, not the default path, which refuses to clobber. `commit_attachment_export` writes files only; it never changes mail.
+- **Read-only:** `list_accounts`, `list_mailboxes`, `list_rules`, `list_templates`, `search_messages`, `get_messages`, `get_thread`, `get_statistics`, `preview_move_by_query`, `preview_attachment_export`, `preview_add_label`, `preview_move_by_list`, `get_attachment_content`, `get_template`, `render_template`. All have `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`.
+- **Mutating destructive:** `update_message`, `update_mailbox`, `update_rule`, `update_draft`, `delete_draft`, `delete_mailbox`, `delete_messages`, `delete_rule`, `delete_template`, `save_attachments`, `save_template`, `commit_move_by_query`, `commit_move_by_list`, `commit_attachment_export`. All have `destructiveHint=true`, and `idempotentHint=true` except `commit_move_by_query`, `commit_move_by_list` and `commit_attachment_export` (each call works through the next slice of a preview). `save_attachments`, `save_template` and `commit_attachment_export` are here because an overwrite option can replace files the caller did not create — the annotation describes capability, not the default path, which refuses to clobber. `commit_attachment_export` writes files only; it never changes mail.
 - **Mutating additive:** `create_mailbox`, `create_draft`, `create_rule`, `commit_add_label`. All have `destructiveHint=false`. Idempotent except `create_draft` and `create_rule` (each call may create a new entity). `commit_add_label` only adds a Gmail label, and adding it again changes nothing.
 
 Counts are deliberately omitted — they are derivable and go stale. `make eval-descriptions` regenerates the authoritative list.
@@ -1124,6 +1124,125 @@ Adds one Gmail label to each held message with Gmail's own `STORE +X-GM-LABELS`,
 - `commit_in_progress`: another call is still working on this preview
 - `imap_required`, `unsupported_account`: as for the preview
 - `imap_error`: IMAP failed part-way (`outcome: "failed"`, with the counts so far)
+
+---
+
+### preview_move_by_list
+
+Check a list of duplicate messages, each against the copy being kept, before moving them out of the way. **Changes nothing.** Fork-local, IMAP only, not for Gmail accounts.
+
+Use it with `commit_move_by_list` to clear duplicates inside one account: each row names a message to move and another copy of it, in the same mailbox, that stays. Nothing is deleted by either tool; the listed messages go to the destination mailbox you name (for example a `_To Delete` folder the user empties themselves).
+
+**The list file.** A CSV on this Mac, at most 5,000 rows, with these columns (others are ignored), one row per message to move:
+
+| Column | Meaning |
+|--------|---------|
+| `account` | Must be the account this call names, on every row |
+| `mailbox`, `uidvalidity`, `uid`, `message_id` | The message to move, as in a `preview_attachment_export` inventory (`manifest_only=true`) of that mailbox |
+| `keep_uid` | The uid, in the same mailbox, of the copy being kept |
+
+A file may cover many mailboxes. The path rules are those of `preview_add_label` (a full path to a regular `.csv` file, reached through no link, at most 5 MB, UTF-8).
+
+The file is refused whole, as badly built, when:
+
+- a message is listed twice, or with two different keep copies;
+- a mailbox is given two `uidvalidity` values;
+- a `keep_uid` is the message itself, or is itself a row to move in the same mailbox ("1 keep 2" with "2 keep 1" would move both copies);
+- a row's mailbox is a drafts, trash, junk or "to delete" folder;
+- a `message_id` is empty.
+
+**The file is only a claim.** Every row is checked live, and a row is held for moving only when all of this holds:
+
+| Reason a row is left out | What was checked |
+|--------------------------|------------------|
+| `stale` | The message at `uid` is there, not marked deleted, and has that Message-ID. Also every row of a mailbox whose `uidvalidity` has changed, or that no longer exists |
+| `keep_missing` | The copy at `keep_uid` is there and not marked deleted |
+| `keep_differs` | The two are the same message: Message-ID, sender, subject and Date header agree |
+| `size_unknown` | The server reported a size for both |
+| `keep_smaller` | The keep copy is not smaller. Compared exactly: one byte smaller is smaller |
+| `keep_parts_differ` | The two have the same kinds of parts in the same places, and no part of the keep copy is smaller. A larger total cannot stand in for a missing attachment |
+
+What each part holds is not read. Read `left_out` before committing: a large count under one reason usually means the list was built wrongly, not that the mail differs.
+
+**Parameters:**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `account` | string | Yes | - | The account holding the messages (Mail.app name or UUID) |
+| `list_file` | string | Yes | - | Full path of the CSV file |
+| `destination_mailbox` | string | Yes | - | Where the listed messages go. It must exist and must not be a mailbox the list moves from |
+
+**Returns:**
+
+```json
+{
+  "success": true,
+  "rows": 2440,
+  "mailboxes": 31,
+  "to_move": 2431,
+  "left_out": {"keep_parts_differ": 6, "stale": 3},
+  "left_out_uids": {"stale": [{"mailbox": "Archive/2019", "uid": 412}]},
+  "state_only_on_moved": {"flagged": [], "unread": [{"mailbox": "INBOX", "uid": 88}]},
+  "samples": [{"mailbox": "INBOX", "uid": 88, "keep_uid": 91, "subject": "...", "sender": "..."}],
+  "rows_not_reached": 0,
+  "preview_id": "…",
+  "expires_in_seconds": 900,
+  "content_is_untrusted": true
+}
+```
+
+- `left_out_uids` lists up to 200 rows per reason; `lists_truncated_at` appears when there were more.
+- `state_only_on_moved`: rows that qualify, but where only the message being moved is flagged or unread. They are still held. Tell the user: that state goes to the destination with the message.
+- `rows_not_reached`: the preview works for about 20 seconds. Rows it did not get to are **not** known to fail. Commit what is held, then preview the same file again: rows already moved come back `stale` at once, so each round gets further.
+- `interrupted_pending`: an earlier move was cut off part-way in one of these mailboxes. A `preview_id` is issued even when nothing else is held, because the commit is what settles it.
+- `preview_id` is null when nothing is held.
+
+**Error Types:** `validation_error` (the file or an argument), `not_found` (the destination mailbox), `unsupported_account` (Gmail), `imap_move_unsupported`, `imap_required`, `account_not_found`, `imap_error`.
+
+---
+
+### commit_move_by_list
+
+Move the messages a `preview_move_by_list` result is holding. Fork-local.
+
+**Every chunk is checked again immediately before it moves**, in the same connection and on the same terms as the preview (25 messages a chunk at most). A message whose keep copy no longer holds up stays where it is and is reported under `left_out_now`. The moving itself is `commit_move_by_query`'s: MOVE where the server has it, otherwise copy, mark only those messages deleted, and expunge only those messages (iCloud). Each call works for about 20 seconds; call again with the same `preview_id` until `outcome` is `"complete"`.
+
+**Parameters:**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `preview_id` | string | Yes | - | From `preview_move_by_list`. Valid for 15 minutes, renewed by each call, never more than an hour |
+| `max_count` | integer | Yes | - | The most messages this whole move may involve, from what the user approved. If the preview holds more, nothing moves |
+
+**Returns:**
+
+```json
+{
+  "success": true,
+  "outcome": "more",
+  "moved": 175,
+  "already_gone": 0,
+  "left_out_now": {"keep_missing": 1},
+  "left_out_now_uids": {"keep_missing": [{"mailbox": "INBOX", "uid": 88}]},
+  "remaining": 2255,
+  "total": 2431,
+  "mailboxes": [{"mailbox": "INBOX", "moved": 175, "left_out_now": 1, "remaining": 40, "outcome": "more"}]
+}
+```
+
+- `outcome`: `"complete"`, `"more"` (call again), or `"failed"` (IMAP failed part-way; `error` says why, and calling again is safe because nothing is moved twice).
+- `left_out_now` uses the preview's reasons. A mailbox rebuilt since the preview has all its rows left as `stale`; the other mailboxes are not affected.
+- `resumed`: messages whose removal an earlier interrupted call left unfinished and this call completed. **Their keep copies are checked again first.** If a keep copy no longer holds up, the originals are left in place and counted under `held_back_uncertain`; the copies already made in the destination are left too, so check those by hand. `commit_move_by_query` applies the same check when it is the one to find such a chunk.
+- `awaiting_copy_check`, `server_slow`, `retry_after_seconds`, `moved_unconfirmed`, `remaining_unverified`: as for `commit_move_by_query`.
+- Each call that moves anything appends a line per mailbox to `~/.apple_mail_mcp/query_move_receipts.jsonl`, with `keep_uids` (which copy each message was moved in favour of).
+
+**Limits.**
+
+- The check compares headers, sizes and the shape of the parts, not what each part holds.
+- A keep copy could be removed by something else in the moment between a chunk's check and its move. The window is one chunk.
+- Moving to a Trash mailbox asks the user to confirm first, on the same terms as `delete_messages`. A folder such as `_To Delete` is an ordinary mailbox and does not prompt; `max_count` is the bound.
+
+**Error Types:** `preview_not_found`, `max_count_exceeded`, `selection_stale` (the account now resolves to a different server or login), `commit_in_progress`, `journal_unreadable`, `unsupported_account`, `imap_required`, `confirmation_required` / `cancelled` (Trash destination), `imap_error` (`outcome: "failed"`, with the counts so far).
 
 ---
 

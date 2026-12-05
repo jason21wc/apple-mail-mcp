@@ -247,6 +247,11 @@ class PreviewEntry:
     identity: tuple[str | None, str | None] = (None, None)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
     chunk_size: int = MOVE_CHUNK
+    # Set by the list move only: for each UID to move, the UID of the copy
+    # being kept and the Message-ID both must carry. They go into the journal
+    # with the chunk, so an interrupted move is not finished unchecked.
+    keep: dict[int, int] = field(default_factory=dict)
+    message_ids: dict[int, str] = field(default_factory=dict)
 
 
 class PreviewStore:
@@ -311,6 +316,11 @@ class PreviewStore:
             entry.chunk_size = self._chunk_sizes.get(identity, MOVE_CHUNK)
             self._entries[preview_id] = entry
         return preview_id
+
+    def chunk_size_for(self, identity: tuple[str | None, str | None]) -> int:
+        """The move step to start at on this server."""
+        with self._lock:
+            return self._chunk_sizes.get(identity, MOVE_CHUNK)
 
     def remember_chunk_size(self, entry: PreviewEntry) -> None:
         with self._lock:
@@ -831,6 +841,10 @@ def _move_chunk(
     }
     if snapshot is not None:
         record["dest_uidvalidity"], record["dest_uidnext"] = snapshot
+    if entry.keep:
+        # Text keys: the record has to compare equal to itself read back.
+        record["keep"] = {str(u): entry.keep[u] for u in uids}
+        record["message_ids"] = {str(u): entry.message_ids[u] for u in uids}
     journal.add(record)
     try:
         parsed = _copy_reporting_uids(client, uids, entry.destination_mailbox)
@@ -889,6 +903,30 @@ def _copies_exist(client: Any, record: dict[str, Any], source_mailbox: str) -> b
         return {int(u) for u in found} >= set(dest_uids)
     finally:
         client.select_folder(source_mailbox, readonly=False)
+
+
+def _keep_holds(client: Any, record: dict[str, Any], present: list[int]) -> bool:
+    """Whether a list move's keep copies still stand, before originals go.
+
+    A list move takes a message only because another copy of it is being
+    kept. Finishing its interrupted chunk on the strength of the destination
+    copies alone would skip that, and either bulk tool may be the one that
+    finishes it. True for a record that names no keep copies (a query move).
+    The source mailbox must be the one selected.
+    """
+    if "keep" not in record and "message_ids" not in record:
+        return True
+    from . import list_moves  # it imports this module
+
+    keep = record.get("keep")
+    try:
+        if not isinstance(keep, dict):
+            return False  # a list move's record, damaged: vouch for nothing
+        pairs = {uid: int(keep[str(uid)]) for uid in present}
+        ids = {uid: str(record["message_ids"][str(uid)]) for uid in present}
+    except (KeyError, TypeError, ValueError):
+        return False  # not a record this can vouch for
+    return not list_moves.check_pairs(client, pairs, ids, deleted_ok=True).refused
 
 
 def _utcnow() -> datetime:
@@ -1007,7 +1045,10 @@ def _settle_copying(
     located = _locate_copies(
         client, record, present, source_mailbox, settled.claimed
     )
-    if located is not None and len(located) == len(present):
+    found_all = located is not None and len(located) == len(present)
+    if found_all and not _keep_holds(client, record, present):
+        settled.held.update(present)
+    elif located is not None and found_all:
         settled.claimed.update(located)
         copied = {
             k: v for k, v in record.items()
@@ -1122,7 +1163,9 @@ def _settle_interrupted(
             _settle_copying(
                 client, journal, record, present, entry.source_mailbox, settled
             )
-        elif _copies_exist(client, record, entry.source_mailbox):
+        elif _copies_exist(client, record, entry.source_mailbox) and _keep_holds(
+            client, record, present
+        ):
             _remove_copied(client, present)
             journal.replace(record, None)
             settled.resumed.extend(present)
@@ -1182,6 +1225,31 @@ class _Progress:
     waiting: int = 0  # messages whose lost copy may still land
     timed_out: bool = False
     slowest: float = 0.0  # seconds the slowest chunk took
+    refused: dict[int, str] = field(default_factory=dict)  # left by ``check``
+
+
+ChunkCheck = Callable[[Any, list[int]], dict[int, str]]
+"""Asked about a chunk immediately before it moves, with the source mailbox
+selected: returns the UIDs that must stay where they are, each with why."""
+
+
+def _screen(
+    client: Any,
+    chunk: list[int],
+    held: set[int],
+    check: ChunkCheck | None,
+    progress: _Progress,
+) -> tuple[list[int], list[int]]:
+    """Which of a chunk to move now, and which are held back in doubt."""
+    there = _present(client, chunk)
+    skip = [u for u in there if u in held]
+    present = [u for u in there if u not in held]
+    if check is not None and present:
+        refused = check(client, present)
+        progress.refused.update(refused)
+        present = [u for u in present if u not in refused]
+    progress.gone += len(chunk) - len(there)
+    return present, skip
 
 
 @contextlib.contextmanager
@@ -1228,6 +1296,7 @@ def _run_chunks(
     journal: MoveJournal,
     time_budget: float,
     clock: Callable[[], float],
+    check: ChunkCheck | None = None,
 ) -> _Progress:
     """Work through the entry's chunks until done, out of time, or failing."""
     progress = _Progress()
@@ -1262,9 +1331,9 @@ def _run_chunks(
                 chunk = todo[progress.done:progress.done + entry.chunk_size]
                 progress.pending = chunk
                 began = clock()
-                present = _present(client, chunk)
-                skip = [u for u in present if u in settled.held]
-                present = [u for u in present if u not in settled.held]
+                present, skip = _screen(
+                    client, chunk, settled.held, check, progress
+                )
                 if present:
                     snapshot = store.advance_snapshot(entry, _move_chunk(
                         client, present, entry, has_move, journal, snapshot
@@ -1277,7 +1346,6 @@ def _run_chunks(
                 entry.chunk_size = _next_size(entry.chunk_size, took)
                 progress.moved.extend(present)
                 progress.held_back.extend(skip)
-                progress.gone += len(chunk) - len(present) - len(skip)
                 progress.done += len(chunk)
                 progress.pending = []
     except MailError:
@@ -1334,6 +1402,7 @@ def _commit_locked(
     journal: MoveJournal,
     time_budget: float,
     clock: Callable[[], float],
+    check: ChunkCheck | None = None,
 ) -> dict[str, Any]:
     if entry.total > max_count:
         raise PreviewTooLargeError(
@@ -1350,6 +1419,7 @@ def _commit_locked(
     with _destination_lock(journal, entry):
         progress = _run_chunks(
             connector, store, preview_id, entry, journal, time_budget, clock,
+            check,
         )
     pending = progress.pending
     untouched = entry.remaining[progress.done + len(pending):]
@@ -1398,28 +1468,47 @@ def _commit_locked(
 
     if result["outcome"] == "complete":
         store.discard(preview_id)
+    if check is not None:
+        result["refused"] = dict(progress.refused)  # the caller's to report
 
     if receipts_path is not None and (
         progress.moved or progress.resumed or progress.error is not None
     ):
         try:
-            _write_receipt(
-                receipts_path,
-                {
-                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    "preview_id": preview_id,
-                    "account": entry.account,
-                    "source_mailbox": entry.source_mailbox,
-                    "destination_mailbox": entry.destination_mailbox,
-                    "selector": entry.selector,
-                    "uidvalidity": entry.uidvalidity,
-                    "source_uids": progress.moved,
-                    "source_uids_unconfirmed": unconfirmed,
-                    "source_uids_resumed": progress.resumed,
-                    "moved": len(progress.moved),
-                    "outcome": result["outcome"],
-                },
-            )
+            _write_receipt(receipts_path, _receipt(
+                entry, preview_id, progress, unconfirmed, result["outcome"]
+            ))
         except OSError as exc:
             result["receipt_error"] = str(exc)
     return result
+
+
+def _receipt(
+    entry: PreviewEntry,
+    preview_id: str,
+    progress: _Progress,
+    unconfirmed: list[int],
+    outcome: str,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "preview_id": preview_id,
+        "account": entry.account,
+        "source_mailbox": entry.source_mailbox,
+        "destination_mailbox": entry.destination_mailbox,
+        "selector": entry.selector,
+        "uidvalidity": entry.uidvalidity,
+        "source_uids": progress.moved,
+        "source_uids_unconfirmed": unconfirmed,
+        "source_uids_resumed": progress.resumed,
+        "moved": len(progress.moved),
+        "outcome": outcome,
+    }
+    if entry.keep:
+        # A list move: which copy each of these was moved in favour of.
+        record["keep_uids"] = {
+            str(uid): entry.keep[uid]
+            for uid in (*progress.moved, *unconfirmed, *progress.resumed)
+            if uid in entry.keep
+        }
+    return record
