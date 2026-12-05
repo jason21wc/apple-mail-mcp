@@ -4098,12 +4098,11 @@ class AppleMailConnector:
             account: Account name (or UUID) hosting the destination mailbox
             gmail_mode: Deprecated and ignored (#364) — moves are always a
                 verified `set mailbox`, never copy+delete.
-            source_mailbox: Optional source mailbox name to narrow the
-                AppleScript scan to one mailbox (O(N) instead of O(N × M × K)).
-                When provided, source is assumed to be in the same `account`
-                as the destination — the common case. To move across
-                accounts, omit `source_mailbox` to fall back to the
-                cross-scan path.
+            source_mailbox: The mailbox the messages are in now, in the
+                same `account` as the destination. Required: a move without
+                it raises ValueError (see `_require_move_source`). Moving
+                between accounts is not done here; the server routes that to
+                `cross_account_filing`.
 
         Returns:
             Number of messages moved
@@ -4114,6 +4113,7 @@ class AppleMailConnector:
         """
         if not message_ids:
             return 0
+        self._require_move_source(destination_mailbox, source_mailbox)
 
         # gmail_mode is deprecated and ignored (#364): the old copy+delete
         # path routed Gmail moves through Trash and lost the message. Every
@@ -4126,6 +4126,28 @@ class AppleMailConnector:
             source_mailbox=source_mailbox,
             destination_mailbox=destination_mailbox,
         )
+
+    @staticmethod
+    def _require_move_source(
+        destination_mailbox: str | None, source_mailbox: str | None
+    ) -> None:
+        """A move must name the mailbox the messages are in (fork-local).
+
+        Without it the script searched every mailbox of every account for
+        each id. On a large account that ran past the script timeout, and a
+        move cut off partway left messages copied but not removed, or
+        removed but not yet copied. Read and flag changes are not affected.
+        Moving between accounts is ``cross_account_filing``'s job.
+        """
+        if destination_mailbox is not None and not (
+            source_mailbox and source_mailbox.strip()
+        ):
+            raise ValueError(
+                "A move needs source_mailbox: the mailbox the messages are "
+                "in now. A move without it is refused, because searching "
+                "every mailbox of every account froze Mail and could leave a "
+                "message half-moved."
+            )
 
     @staticmethod
     def _parse_move_counts(result: str) -> tuple[int, int]:
@@ -4314,11 +4336,11 @@ class AppleMailConnector:
             account: Account hosting destination (required when
                 ``destination_mailbox`` is set). Also used with
                 ``source_mailbox`` for narrow-path optimization.
-            source_mailbox: Optional source mailbox. With ``account``,
-                narrows the AppleScript scan to one mailbox. Required to
-                unlock the IMAP fast path on move-only patches (#149) —
-                without it, the move runs via AppleScript even when
-                IMAP is configured.
+            source_mailbox: The mailbox the messages are in. Required when
+                ``destination_mailbox`` is set (a move without it raises
+                ValueError). For read and flag changes it is optional and,
+                with ``account``, narrows the AppleScript scan to one
+                mailbox.
             gmail_mode: Deprecated and ignored (#364). Moves are always a
                 verified ``set mailbox`` (IMAP relabel when available);
                 copy+delete is gone because it trashed Gmail messages.
@@ -4360,6 +4382,7 @@ class AppleMailConnector:
                 "update_message: account is required when "
                 "destination_mailbox is set"
             )
+        self._require_move_source(destination_mailbox, source_mailbox)
 
         imap_count = self._try_imap_fast_paths(
             message_ids,

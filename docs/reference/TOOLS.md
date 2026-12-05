@@ -484,12 +484,43 @@ Patch one or more messages: change read state, flag color, and/or move to anothe
 | `read_status` | boolean \| null | No | null | `True` marks read, `False` marks unread, `null` leaves unchanged |
 | `flagged` | boolean \| null | No | null | `True` flags (red if no `flag_color` given — Mail.app's default flag color), `False` clears, `null` leaves unchanged |
 | `flag_color` | string \| null | No | null | One of `orange`, `red`, `yellow`, `blue`, `green`, `purple`, `gray`, `none`. `"none"` clears the flag. Implies `flagged=True` for non-`none` values. |
-| `destination_mailbox` | string \| null | No | null | Target mailbox name to move to. Requires `account`. |
-| `account` | string \| null | No | null | Account name (required when `destination_mailbox` is set; also unlocks the IMAP narrow-path optimization) |
-| `source_mailbox` | string \| null | No | null | Optional narrow-path hint — narrows the AppleScript scan to one mailbox. Required to unlock the IMAP fast path on move-only patches (#149) — without it, the move runs via AppleScript even when IMAP is configured. |
+| `destination_mailbox` | string \| null | No | null | Target mailbox name to move to. Requires `account` and `source_mailbox`. |
+| `account` | string \| null | No | null | Account holding the destination mailbox (required when `destination_mailbox` is set; also unlocks the IMAP narrow-path optimization) |
+| `source_mailbox` | string \| null | No | null | The mailbox the messages are in now. **Required for every move.** For read and flag changes it is an optional narrow-path hint. |
+| `source_account` | string \| null | No | null | The account the messages are in now, when that is not `account`. Only for a move; see "Filing into another account". |
 | `gmail_mode` | boolean | No | false | **Deprecated and ignored (#364).** The move strategy is chosen automatically; this flag does nothing. Slated for removal at v1.0 (#369). |
 
 > **Gmail label moves (#364).** The old `gmail_mode` copy+delete strategy silently routed Gmail INBOX→label moves through `[Gmail]/Trash` (stripping the destination label) and reported success anyway — data loss. It has been removed. Moves now run via IMAP `UID MOVE` when the account has IMAP configured (the reliable Gmail relabel); otherwise via a **verified** AppleScript `set mailbox`. If a move can't be confirmed (the Gmail silent-no-op), `update_message` returns `error_type: "imap_required"` instead of falsely succeeding — configure IMAP with `apple-mail-fast-mcp setup-imap --account <name>` and pass `source_mailbox`.
+
+**A move must name its source.** A call with `destination_mailbox` and no `source_mailbox` returns `validation_error` and does nothing. It used to search every mailbox of every account for each ID; on a large account that ran past the 60-second script limit, froze Mail, and a move cut off partway left messages copied but not removed, or removed before the copy had landed.
+
+**Filing into another account.** To file a message from one account into a mailbox of another (for example from a work inbox into an iCloud folder), pass `source_account` + `source_mailbox` for where it is and `account` + `destination_mailbox` for where it goes. Mail's own cross-account move is a copy followed by a remove on Mail's schedule, and its result cannot be trusted, so this path never asks Mail to move. For each message, on its own:
+
+1. The destination's server is checked. A message already there is not copied again.
+2. Mail is asked to **copy** it into the destination mailbox.
+3. The destination's server is polled until it shows the copy. Only that counts as arrival.
+4. Only then is the original taken out of the source folder, and only where that deletes nothing: on a Gmail-hosted source the folder's label is removed and the message stays in All Mail (this needs All Mail shown over IMAP). On any other source, and for Gmail system folders such as Sent Mail, the original is left in place.
+
+The response carries `outcomes`, one per ID in order, each with a `state`:
+
+| State | Meaning |
+|-------|---------|
+| `filed` | Copy confirmed on the destination's server; original out of the source folder. |
+| `already_in_destination` | It was already there; no second copy was made. `source` says what became of the original. |
+| `filed_source_not_removed` | Copy confirmed; the original is still in the source folder. `detail` says why. |
+| `copied_not_visible_yet` | Mail accepted the copy but the server does not show it yet. The original is untouched. Call again later; do not copy it by another route. |
+| `not_found_in_source` | Not in the source mailbox. |
+| `failed` | Mail refused the copy with an error and the server does not show it. The original is untouched. |
+| `unknown` | A server could not be checked, Mail did not answer within its 60-second limit, or the message has no Message-ID. Nothing is assumed, and the original is untouched. After a timeout Mail may still finish the copy; call again later. |
+| `not_attempted` | The call stopped starting new messages after about 40 seconds, so that it answers while the caller is still listening. Call again with these IDs. |
+
+`counts` totals the states. `updated` counts messages confirmed in the destination. `success` is `false` (with `error_type: "partial_filing"`) when any message is `copied_not_visible_yet`, `not_found_in_source`, `failed`, `unknown` or `not_attempted`. When a copy is confirmed but its original was left in the source folder, `success` stays `true` and a top-level `note` gives the count. Every state is the servers' answer at that moment. Calling again with the same IDs is safe: it finishes what was left and never makes a second copy.
+
+Requirements and limits: IMAP must be set up for the destination account (arrivals are confirmed there); RFC Message-IDs also need IMAP on the source account. It cannot be combined with a read or flag change in the same call. In test mode both accounts must be the test account. Two account names that are the same server login are refused; use an ordinary move.
+
+Slow copies: when Mail has been asked for a copy and the server does not show it yet (`copied_not_visible_yet`, or `unknown` after a timeout), the same message is not copied into that mailbox again for 15 minutes; a call in that time only looks for it. This stops a slow upload from leaving two copies. The record is in memory and is lost when the server restarts. One message can take longer than a client waits (two scripts of up to 60 seconds each, plus the wait for the server); the work still finishes safely, and calling again reports where the message stands.
+
+What it does not check: arrival is confirmed by Message-ID alone, not by comparing content, so a different message that carries the same Message-ID and is already in the destination mailbox is reported `already_in_destination`. A message with no Message-ID is never copied (`unknown`), because its arrival could not be confirmed. The original is released only when exactly one message in the source folder carries the Message-ID and Gmail's own id matches exactly one message in All Mail; otherwise it is left.
 
 **Patch semantics:** caller specifies only the fields they want changed. At least one field parameter must be set; otherwise returns `validation_error`.
 
@@ -551,6 +582,16 @@ update_message(
     flag_color="green",
     destination_mailbox="Done",
     account="Work",
+    source_mailbox="INBOX",
+)
+
+# File a work message into an iCloud folder (copy, confirm, then archive the original)
+update_message(
+    message_ids=["abc123@example.com"],
+    destination_mailbox="Deals/Open",
+    account="iCloud",
+    source_account="Work",
+    source_mailbox="INBOX",
 )
 ```
 
@@ -558,11 +599,13 @@ update_message(
 
 - Maximum 100 message IDs per request
 - At least one of `read_status`, `flagged`, `flag_color`, `destination_mailbox` must be set
-- `destination_mailbox` requires `account`
+- `destination_mailbox` requires `account` and `source_mailbox`
+- `source_account` requires `destination_mailbox`
 
 **Error Codes:**
 
-- `validation_error`: Too many IDs, no fields set, or missing `account` for move
+- `validation_error`: Too many IDs, no fields set, a move without `account` or `source_mailbox`, or filing into another account combined with a read or flag change
+- `partial_filing`: filing into another account left one or more messages unconfirmed; see `outcomes`
 - `account_not_found`: `account` does not match a configured Mail.app account
 - `not_found`: `destination_mailbox` not found on the account
 - `imap_required`: A move could not be confirmed via AppleScript (the Gmail silent-no-op) and the account has no IMAP configured (#364). Run `apple-mail-fast-mcp setup-imap --account <name>` and pass `source_mailbox`.

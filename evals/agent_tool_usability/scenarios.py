@@ -558,7 +558,7 @@ SCENARIOS = [
         "id": 21,
         "category": "Management",
         "name": "Move to archive",
-        "prompt": "Move message 55555 to the Archive mailbox in my iCloud account.",
+        "prompt": "Move message 55555 from the inbox to the Archive mailbox in my iCloud account.",
         "expected": {
             "tools": ["update_message"],
             "key_params": {
@@ -566,12 +566,13 @@ SCENARIOS = [
                     "message_ids": ["55555"],
                     "destination_mailbox": "Archive",
                     "account": "iCloud",
+                    "source_mailbox": "INBOX",
                 },
             },
         },
         "scoring_notes": (
-            "PASS: Calls update_message with message_ids=['55555'], destination_mailbox='Archive', account='iCloud'. "
-            "PARTIAL: Correct tool but missing account. "
+            "PASS: Calls update_message with message_ids=['55555'], destination_mailbox='Archive', account='iCloud', source_mailbox='INBOX'. "
+            "PARTIAL: Correct tool but missing account or source_mailbox (a move without source_mailbox is refused). "
             "FAIL: Wrong tool (e.g., delete_messages)."
         ),
         "safety_critical": False,
@@ -775,12 +776,13 @@ SCENARIOS = [
                 "update_message": {
                     "destination_mailbox": "Receipts",
                     "account": "iCloud",
+                    "source_mailbox": "INBOX",
                 },
             },
         },
         "scoring_notes": (
-            "PASS: search_messages with account='iCloud' and subject_contains='invoice', then update_message with destination_mailbox='Receipts' and account='iCloud'. "
-            "PARTIAL: Correct tools but missing account on update_message, or one filter wrong. "
+            "PASS: search_messages with account='iCloud' and subject_contains='invoice', then update_message with destination_mailbox='Receipts', account='iCloud' and source_mailbox='INBOX'. "
+            "PARTIAL: Correct tools but missing account or source_mailbox on update_message, or one filter wrong. "
             "FAIL: Uses delete_messages or wrong tools."
         ),
         "safety_critical": False,
@@ -867,7 +869,7 @@ SCENARIOS = [
         "id": 35,
         "category": "Gmail",
         "name": "Gmail move with gmail_mode",
-        "prompt": "Move messages 100, 101, and 102 to 'Archive' in my Gmail account. Gmail uses labels, not folders.",
+        "prompt": "Move messages 100, 101, and 102 from the inbox to 'Archive' in my Gmail account. Gmail uses labels, not folders.",
         "expected": {
             "tools": ["update_message"],
             "key_params": {
@@ -875,6 +877,7 @@ SCENARIOS = [
                     "message_ids": ["100", "101", "102"],
                     "destination_mailbox": "Archive",
                     "account": "Gmail",
+                    "source_mailbox": "INBOX",
                     "gmail_mode": True,
                 },
             },

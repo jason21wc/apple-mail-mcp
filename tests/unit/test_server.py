@@ -1787,12 +1787,19 @@ class TestUpdateMessage:
         mock_mail.update_message.return_value = 1
 
         await update_message(
-            ["1"], destination_mailbox="Archive", account="Gmail"
+            ["1"],
+            destination_mailbox="Archive",
+            account="Gmail",
+            source_mailbox="INBOX",
         )
 
         kwargs = mock_mail.update_message.call_args.kwargs
         assert kwargs["destination_mailbox"] == "Archive"
         assert kwargs["account"] == "Gmail"
+        assert kwargs["source_mailbox"] == "INBOX"
+        assert kwargs["read_status"] is None
+        assert kwargs["flagged"] is None
+        assert kwargs["flag_color"] is None
 
     # ---- Combinations (single-pass, AC #2) ------------------------------
 
@@ -1829,6 +1836,7 @@ class TestUpdateMessage:
             flag_color="red",
             destination_mailbox="Archive",
             account="iCloud",
+            source_mailbox="INBOX",
         )
 
         kwargs = mock_mail.update_message.call_args.kwargs
@@ -1885,6 +1893,7 @@ class TestUpdateMessage:
             ["1"],
             destination_mailbox="Archive",
             account="Gmail",
+            source_mailbox="INBOX",
             gmail_mode=True,
         )
 
@@ -1920,7 +1929,10 @@ class TestUpdateMessage:
         mock_mail.update_message.side_effect = MailAccountNotFoundError("x")
 
         result = await update_message(
-            ["1"], destination_mailbox="Archive", account="Bogus"
+            ["1"],
+            destination_mailbox="Archive",
+            account="Bogus",
+            source_mailbox="INBOX",
         )
 
         assert result["success"] is False
@@ -1933,7 +1945,10 @@ class TestUpdateMessage:
         mock_mail.update_message.side_effect = MailMailboxNotFoundError("x")
 
         result = await update_message(
-            ["1"], destination_mailbox="Bogus", account="Gmail"
+            ["1"],
+            destination_mailbox="Bogus",
+            account="Gmail",
+            source_mailbox="INBOX",
         )
 
         assert result["success"] is False
