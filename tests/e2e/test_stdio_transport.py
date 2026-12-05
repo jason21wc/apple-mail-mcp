@@ -48,6 +48,8 @@ EXPECTED_TOOLS = {
     "commit_attachment_export",
     "preview_add_label",
     "commit_add_label",
+    "preview_move_by_list",
+    "commit_move_by_list",
     "save_attachments",
     "get_attachment_content",
     "create_mailbox",

@@ -25,6 +25,7 @@ from . import (
     build_info,
     cross_account_filing,
     label_lists,
+    list_moves,
     query_moves,
     search_summary,
 )
@@ -3046,6 +3047,252 @@ async def commit_add_label(preview_id: str, max_count: int) -> dict[str, Any]:
             )
         except Exception as log_exc:  # noqa: BLE001
             logger.error("commit_add_label audit log failed: %s", log_exc)
+            result["audit_log_error"] = str(log_exc)
+        if result["outcome"] == "failed":
+            return {"success": False, "error_type": "imap_error", **result}
+        return {"success": True, **result}
+    except Exception as e:
+        return _query_move_error(operation, e)
+
+
+# ---------------------------------------------------------------------------
+# Move a listed set of duplicates, each checked against its keep copy
+# (fork-local; see list_moves.py)
+# ---------------------------------------------------------------------------
+
+# Shares the query move's store for what it remembers about the server (how
+# large a step it last coped with); the lists themselves are held apart.
+_list_move_store = list_moves.ListStore(inner=_query_move_store)
+
+
+@_tool(
+    {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True, "idempotentHint": True}
+)
+async def preview_move_by_list(
+    account: str,
+    list_file: str,
+    destination_mailbox: str,
+) -> dict[str, Any]:
+    """Check a list of duplicate messages, each against the copy being kept,
+    before moving them out of the way. Changes nothing.
+
+    Use with ``commit_move_by_list`` to clear duplicates inside one account:
+    each row names a message to move and another copy of it, in the same
+    mailbox, that stays. Not for Gmail accounts.
+
+    The list is a CSV file on this Mac with these columns (others are
+    ignored), one row per message to move:
+
+    - ``account``: must be the account this call names, on every row;
+    - ``mailbox``, ``uidvalidity``, ``uid``, ``message_id``: the message to
+      move, as in a ``preview_attachment_export`` inventory
+      (``manifest_only=true``) of that mailbox;
+    - ``keep_uid``: the uid, in the same mailbox, of the copy being kept.
+
+    A file may cover many mailboxes. It is refused whole, as badly built,
+    when a message is listed twice or with two keep copies, a mailbox is
+    given two ``uidvalidity`` values, a ``keep_uid`` is the message itself
+    or is itself a row to move, or a row's mailbox is a drafts, trash or
+    junk folder.
+
+    The file is only a claim. Every row is checked live, and a row is held
+    for moving only when all of this holds:
+
+    - the message at ``uid`` is there, not marked deleted, and has that
+      Message-ID (else ``stale``);
+    - the copy at ``keep_uid`` is there and not marked deleted (else
+      ``keep_missing``);
+    - the two are the same message: Message-ID, sender, subject and Date
+      header agree (else ``keep_differs``);
+    - both sizes are known (else ``size_unknown``) and the keep copy is not
+      smaller, by even one byte (else ``keep_smaller``);
+    - the two have the same kinds of parts in the same places, and no part
+      of the keep copy is smaller (else ``keep_parts_differ``), so a larger
+      total cannot hide a missing attachment.
+
+    What each part holds is not read. Read ``left_out`` before committing:
+    a large count under one reason usually means the list was built wrongly.
+
+    Args:
+        account: The account holding the messages (Mail.app name or UUID).
+        list_file: Full path of the CSV file (at most 5,000 rows).
+        destination_mailbox: Where the listed messages go. It must exist and
+            must not be a mailbox the list moves from.
+
+    Returns:
+        ``rows`` (read from the file); ``mailboxes``; ``to_move`` (checked
+        and held); ``left_out`` (counts by reason) and ``left_out_uids``
+        (mailbox and uid of up to 200 rows per reason;
+        ``lists_truncated_at`` when there were more);
+        ``state_only_on_moved`` (rows that qualify but where only the
+        message being moved is ``flagged`` or ``unread``: tell the user,
+        that state goes to the destination with it); ``samples`` (up to
+        three rows with subject and sender); ``rows_not_reached`` (time ran
+        out before these were checked: commit what is held, then preview
+        again; they are NOT known to fail); ``interrupted_pending`` (an
+        earlier move was cut off part-way: the next commit settles it);
+        ``preview_id`` (null when nothing is held) and
+        ``expires_in_seconds``.
+    """
+    operation = "preview_move_by_list"
+    try:
+        safety_err = check_test_mode_safety("preview_move_by_list", account=account)
+        if safety_err:
+            return safety_err
+        rate_err = check_rate_limit(operation, {"account": account})
+        if rate_err:
+            return rate_err
+
+        try:
+            list_path = Path(list_file).expanduser()
+        except RuntimeError:
+            raise ValueError("list_file must be a full path") from None
+        # In a worker thread: reading the file and the mailboxes both block.
+        result = await asyncio.to_thread(
+            list_moves.preview,
+            query_moves.connector_for(mail, account),
+            _list_move_store,
+            account=account,
+            list_file=list_path,
+            destination_mailbox=destination_mailbox,
+            journal_path=_query_move_journal_path(),
+        )
+        operation_logger.log_operation(
+            operation,
+            {
+                "account": account,
+                "destination_mailbox": destination_mailbox,
+                "rows": result["rows"],
+                "to_move": result["to_move"],
+            },
+            "success",
+        )
+        return _mark_untrusted(
+            {"success": True, **result}, has_content=bool(result.get("samples"))
+        )
+    except Exception as e:
+        return _query_move_error(operation, e, account)
+
+
+@_tool(
+    {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True, "idempotentHint": False},
+    mutating=True,
+)
+async def commit_move_by_list(
+    preview_id: str,
+    max_count: int,
+    ctx: Context | None = None,
+) -> dict[str, Any]:
+    """Move the messages a ``preview_move_by_list`` result is holding.
+
+    Every chunk (25 messages at most) is checked again, on the same terms as
+    the preview, immediately before it moves. A message whose keep copy no
+    longer holds up stays where it is and is reported under
+    ``left_out_now``. Nothing is deleted: the messages go to the previewed
+    destination mailbox. Each call works for about 20 seconds and then
+    returns; when ``outcome`` is ``"more"``, call again with the same
+    ``preview_id`` until it is ``"complete"``. If a call errors or times
+    out, do not assume nothing moved: preview again and compare counts.
+
+    When a result carries ``server_slow``, wait ``retry_after_seconds``
+    before the next call; calling sooner moves nothing.
+
+    Args:
+        preview_id: From ``preview_move_by_list``. Valid for 15 minutes,
+            renewed by each call, and never for more than an hour.
+        max_count: The most messages this whole move may involve. If the
+            preview holds more, nothing moves. Set it from what the user
+            approved, not from the preview's own count.
+
+    Returns:
+        ``moved`` (this call); ``already_gone`` (held messages no longer in
+        their mailbox); ``left_out_now`` (counts by reason, the preview's
+        reasons) and ``left_out_now_uids``; ``remaining``; ``total``;
+        ``mailboxes`` (per mailbox worked on in this call); ``outcome``:
+
+        - ``"complete"``: everything held has been handled.
+        - ``"more"``: call again with the same ``preview_id``.
+        - ``"failed"``: IMAP failed part-way. ``error`` says why.
+          ``moved_unconfirmed`` counts messages that left their mailbox
+          without a confirmed reply. Calling again is safe: nothing is
+          moved twice.
+
+        ``resumed`` counts messages whose removal an earlier interrupted
+        call left unfinished and this call completed, after checking their
+        keep copies again. ``held_back_uncertain`` counts messages left in
+        place because their copies in the destination, or their keep
+        copies, could not be confirmed; check those by hand.
+        ``awaiting_copy_check`` counts messages whose copy lost its reply
+        and may still land.
+
+    Moving to a Trash mailbox asks the user to confirm first, on the same
+    terms as ``delete_messages``.
+    """
+    operation = "commit_move_by_list"
+    try:
+        entry = _list_move_store.get(preview_id)
+
+        safety_err = check_test_mode_safety("commit_move_by_list", account=entry.account)
+        if safety_err:
+            return safety_err
+        rate_err = check_rate_limit(operation, {"account": entry.account})
+        if rate_err:
+            return rate_err
+
+        if entry.total > max_count:
+            # Checked here as well as in commit() so the user is never asked
+            # to confirm a move that is then refused.
+            raise query_moves.PreviewTooLargeError(
+                f"the preview holds {entry.total} messages, above "
+                f"max_count={max_count}; nothing was moved"
+            )
+
+        if _is_trash_destination(entry.destination_mailbox):
+            left = sum(len(part.remaining) for part in entry.parts)
+            # The prompt can sit unanswered: do not let the preview lapse
+            # under it.
+            _list_move_store.touch(preview_id)
+            cancel_err = await _elicit_confirmation(
+                ctx,
+                f"Move up to {left} listed message(s) in {entry.account} to "
+                f"{entry.destination_mailbox}?\n\n"
+                f"This is the same outcome as deleting them. Recoverable from "
+                f"that mailbox until it is emptied.",
+                operation,
+                {
+                    "count": left,
+                    "account": entry.account,
+                    "destination_mailbox": entry.destination_mailbox,
+                },
+            )
+            if cancel_err:
+                return cancel_err
+
+        result = await asyncio.to_thread(
+            list_moves.commit,
+            query_moves.connector_for(mail, entry.account),
+            _list_move_store,
+            preview_id=preview_id,
+            max_count=max_count,
+            receipts_path=_query_move_receipts_path(),
+            journal_path=_query_move_journal_path(),
+        )
+        # Mail has already moved. A logging failure must not replace that
+        # result with an error the caller would read as "nothing happened".
+        try:
+            operation_logger.log_operation(
+                operation,
+                {
+                    "account": entry.account,
+                    "destination_mailbox": entry.destination_mailbox,
+                    "moved": result["moved"],
+                    "remaining": result["remaining"],
+                    "outcome": result["outcome"],
+                },
+                "success" if result["outcome"] != "failed" else "failure",
+            )
+        except Exception as log_exc:  # noqa: BLE001
+            logger.error("commit_move_by_list audit log failed: %s", log_exc)
             result["audit_log_error"] = str(log_exc)
         if result["outcome"] == "failed":
             return {"success": False, "error_type": "imap_error", **result}

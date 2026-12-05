@@ -198,6 +198,28 @@ Why it is fork-local rather than proposed upstream first (ADR-2): it was
 needed now for a one-off backlog, and it builds on `query_moves.py`, which is
 itself not upstream yet. It is a candidate to propose together with that.
 
+`preview_move_by_list` and `commit_move_by_list` (`list_moves.py`,
+2026-12-05). The job behind them: thousands of same-folder duplicates in an
+iCloud account, found by a script from manifest-only inventories, to be put
+in a holding folder the owner empties himself. The query move selects by
+filter and cannot say "this one, because that one stays".
+
+- **A row is a pair.** The message to move and the copy being kept, in the
+  same mailbox. The file is a claim: both are read live and must be the same
+  message, with the keep copy not smaller, in total or in any part.
+- **Checked twice.** At preview, and again for each chunk in the connection
+  that moves it, immediately before the move.
+- **One mover.** There is no second chunk loop: `query_moves._run_chunks`
+  takes an optional per-chunk check, and the journal, destination lock,
+  time budget and receipts are the query move's. That is this pair's one
+  change to `query_moves.py`.
+- **An interrupted chunk keeps its condition.** A list move's journal record
+  carries each message's keep copy. Whichever tool later finishes that chunk
+  checks the keep copies again before removing an original, and holds the
+  chunk if one fails.
+- **The list cannot name both copies.** A keep copy that is itself a row to
+  move is refused when the file is read.
+
 Everything else the fork once carried has converged into upstream and been
 dropped. Fork infrastructure that is not a behavior change: governance
 integration, the attachment-retrieval skill, and
