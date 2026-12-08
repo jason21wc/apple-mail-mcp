@@ -336,12 +336,16 @@ class TestNothingIsGuessed:
         world.file(["a@x"])
         assert len(world.copies()) == 2
 
-    def test_a_refused_copy_is_not_held(self) -> None:
+    def test_a_copy_that_errored_is_held_too(self) -> None:
+        # An error from Mail does not prove no copy is on its way, so the
+        # retry waits like any other. (A copy refused before it started, for
+        # a missing mailbox, is not held: test_move_leftover_copies.)
         world = World(["a@x"])
         world.copy_behaviour["a@x"] = "error"
         world.file(["a@x"])
         del world.copy_behaviour["a@x"]
-        assert _states(world.file(["a@x"])) == ["filed"]
+        assert _states(world.file(["a@x"])) == ["copied_not_visible_yet"]
+        assert len(world.copies()) == 1  # asked once, not again
 
     @pytest.mark.parametrize(
         "text", ["AppleEvent timed out. (-1712)", "error -1712", "Script execution timeout"]

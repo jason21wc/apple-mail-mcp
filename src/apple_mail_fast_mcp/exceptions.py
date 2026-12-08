@@ -75,6 +75,30 @@ class MailImapMoveUnsupportedError(MailError):
     pass
 
 
+class MailMoveIncompleteError(MailError):
+    """A copy-then-remove move stopped where trying again by another route
+    would leave two copies in the destination (fork-local).
+
+    Raised when the connection broke while the copy was being made, when a
+    step after the copy failed, or when a message was already in the
+    destination and so was left where it is. Deliberately not a fallback
+    error: the caller must not go on to move the same messages through
+    Mail. ``moved`` is how many did move; ``left_in_source`` names the
+    messages left in place because the destination already holds them.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        moved: int = 0,
+        left_in_source: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.moved = moved
+        self.left_in_source = list(left_in_source or [])
+
+
 class MailImapTrashNotFoundError(MailError):
     """The IMAP server doesn't advertise a \\Trash SPECIAL-USE folder
     (RFC 6154) and no folder matching the conventional names (Trash,

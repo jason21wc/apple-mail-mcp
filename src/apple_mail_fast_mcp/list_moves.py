@@ -104,8 +104,10 @@ def _is_not_a_source(mailbox: str) -> bool:
     )
 
 
-def _read_row(cells: dict[str, Any], line: int, account: str) -> Row:
-    if _name(cells.get("account"), line, "account").casefold() != account:
+def _read_row(
+    cells: dict[str, Any], line: int, is_account: Callable[[str], bool]
+) -> Row:
+    if not is_account(_name(cells.get("account"), line, "account")):
         raise ValueError(f"line {line}: account is not the account this call names")
     row = Row(
         line=line,
@@ -129,15 +131,32 @@ def _read_row(cells: dict[str, Any], line: int, account: str) -> Row:
     return row
 
 
-def read_list(path: Path, account: str) -> list[Row]:
+def read_list(
+    path: Path, account: str, same_account: Callable[[str, str], bool] | None = None
+) -> list[Row]:
     """Read and check the list. Errors never quote what the file holds.
 
     Refused as badly built, whole: a message listed twice or with two keep
     copies, one mailbox given two UIDVALIDITY values, and a keep copy that
     is itself a row to move ("1 keep 2" with "2 keep 1" would move both).
+
+    A row names the account as the caller does, or, when ``same_account``
+    is given, by any other name it says is that account (a list may carry
+    the account's name where the call carries its UUID).
     """
     text = _open_list(path)
     wanted = account.strip().casefold()
+    known: dict[str, bool] = {}
+
+    def is_account(name: str) -> bool:
+        if name.casefold() == wanted:
+            return True
+        if same_account is None:
+            return False
+        if name not in known:
+            known[name] = bool(same_account(name, account.strip()))
+        return known[name]
+
     reader = csv.DictReader(io.StringIO(text, newline=""))
     rows: list[Row] = []
     moving: dict[tuple[str, int], Row] = {}
@@ -155,7 +174,7 @@ def read_list(path: Path, account: str) -> list[Row]:
                     f"list_file holds more than {ROW_CEILING} rows; split it "
                     "into several files"
                 )
-            row = _read_row(cells, line, wanted)
+            row = _read_row(cells, line, is_account)
             box = qm._mailbox_key(row.mailbox)
             if validity.setdefault(box, row.uidvalidity) != row.uidvalidity:
                 raise ValueError(
@@ -530,10 +549,11 @@ def preview(
     journal_path: Path | None = None,
     time_budget: float = TIME_BUDGET_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    same_account: Callable[[str, str], bool] | None = None,
 ) -> dict[str, Any]:
     """Check every row live and hold the ones that pass. Changes nothing."""
     _reject_control_chars(destination_mailbox, "destination_mailbox")
-    rows = read_list(Path(list_file), account)
+    rows = read_list(Path(list_file), account, same_account)
     groups = _grouped(rows)
     destination = destination_mailbox.strip().casefold()
     if any(name.strip().casefold() == destination for name in groups):
