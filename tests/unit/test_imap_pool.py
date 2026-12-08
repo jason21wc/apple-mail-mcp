@@ -203,6 +203,27 @@ class TestIdleReconnect:
         client.login.assert_called_once()
 
 
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_connection_whose_read_timed_out_is_replaced(
+        self, mock_cls: MagicMock,
+        pool: ImapConnectionPool,
+    ) -> None:
+        """A read that timed out leaves the socket's reader refusing every
+        later read ("cannot read from timed out object"). If such a
+        connection is still cached, the next session gets a new one."""
+        clients = [MagicMock(), MagicMock()]
+        mock_cls.side_effect = clients
+
+        with pool.session("h", 993, "u@e.com", "pw", 3.0):
+            pass
+        clients[0]._imap.file.raw._timeout_occurred = True
+
+        with pool.session("h", 993, "u@e.com", "pw", 3.0) as c:
+            assert c is clients[1]
+
+        clients[0].logout.assert_called_once()
+
+
 # ---------------------------------------------------------------------------
 # Error invalidation
 # ---------------------------------------------------------------------------

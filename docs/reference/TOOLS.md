@@ -1271,7 +1271,7 @@ Use it with `commit_transfer_by_list` to file listed messages out of a Gmail lab
 | `uid` | The message's uid in `source_mailbox` |
 | `message_id` | Its Message-ID. The live message must carry it |
 | `dest_account` | Must be the call's `account` (name or UUID) |
-| `dest_mailbox` | The mailbox it is filed into. Must already exist |
+| `dest_mailbox` | The mailbox it is filed into. Must already exist. Read exactly as written, spaces at either end included (` Project Support/Taxes` is not `Project Support/Taxes`); the same goes for `source_mailbox`, and for the mailbox columns of the other list tools |
 
 The whole file is refused (`validation_error`, naming the line) when it is badly built: a row listed twice, one message with two destinations, two rows sending the same Message-ID to the same mailbox, an empty `message_id`, one mailbox with two `uidvalidity` values, a source that is Drafts, Trash, Junk or a Gmail system folder, or a destination that is Drafts, Trash or Junk.
 
@@ -1309,6 +1309,8 @@ The whole file is refused (`validation_error`, naming the line) when it is badly
 - `to_copy`: in the source, not yet in the destination.
 - `already_in_destination`: the destination already holds the same Message-ID. The commit compares the two byte for byte and, only if they match, removes the label. It never copies a second one.
 - `destination_size_differs`: how many of those report another size than the original. Reported sizes are not proof either way, so they are held; expect `copy_differs` for them at commit, with nothing copied or removed.
+- `destination_size_gaps` (present when any differ, up to 200 rows): per row, `source_size`, `destination_sizes` and `gap` in bytes (the destination's size minus the source's, for the copy closest in size). `destination_size_gap_summary` gives the spread: how many destination copies are smaller and larger, the smallest, median and largest gap, and the largest gap as a percentage of its original. A few bytes points at headers or line endings; a copy smaller by kilobytes or more points at lost content.
+- A connection that dies while the preview reads is replaced and the preview read again, once, before `imap_error` is returned.
 - `left_out` reasons: `stale` (the uid is gone, marked deleted, or now a different message), `size_unknown`, `too_large` (over 25 MB: file those by hand), `no_gmail_id`, `id_not_searchable` (the Message-ID header is not written as `<id>`, or holds characters an IMAP search cannot carry; the destination could not be searched for it afterwards, so a repeat run could copy it twice: file it by hand), `destination_missing` (mailboxes are never created).
 - `rows_not_reached`: time ran out (about 20 seconds) before these were checked. Commit what is held, then preview again; they are not known to fail.
 - The preview is held in memory for 15 minutes. A server restart drops it; preview again.
@@ -1337,6 +1339,8 @@ File the messages a `preview_transfer_by_list` result is holding. Fork-local.
 Each call works for about 20 seconds; call again with the same `preview_id` until `outcome` is `"complete"`. A message over 5 MB is handled in a call of its own.
 
 **An error ends the call, not the report.** If a server fails after some messages were handled, the answer still carries their counts, plus `stopped_by_error`. The connection that failed is dropped. Call again for the rest.
+
+**An error answer means nothing changed.** A commit returns `success: false` only when no row was started; the answer says so under `nothing_changed`. A connection that dies before any row is started is replaced and the call tried again, once. After a row has been started the call is never tried again by the server, because that row's copy may have landed.
 
 **Parameters:**
 

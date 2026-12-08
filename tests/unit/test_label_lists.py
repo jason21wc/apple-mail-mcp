@@ -1801,3 +1801,16 @@ class TestWhyARowCouldNotBeJudged:
         world.pair(1, parts=[_text(PROSE)],
                    copy_changes={"parts": [_text(PROSE + b"more\r\n")]})
         assert "why" not in world.preview()["body_differences"][0]
+
+
+class TestNameCell:
+    def test_trimmed_unless_asked_as_written(self) -> None:
+        assert ll._name(" iCloud ", 2, "copy_account") == "iCloud"
+        assert ll._name(" Project Support", 2, "copy_mailbox", as_written=True) == (
+            " Project Support"
+        )
+
+    def test_spaces_only_is_empty_either_way(self) -> None:
+        for as_written in (False, True):
+            with pytest.raises(ValueError, match="empty"):
+                ll._name("  ", 2, "copy_mailbox", as_written=as_written)

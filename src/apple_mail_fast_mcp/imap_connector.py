@@ -81,6 +81,18 @@ def _apply_operation_timeout(client: IMAPClient) -> None:
     ``client.login(...)`` at every connection-open site. (#249)"""
     client.socket().settimeout(OPERATION_TIMEOUT_S)
 
+def _read_timed_out(client: Any) -> bool:
+    """Whether a read on this connection has already timed out.
+
+    After one timeout Python's socket reader refuses every later read with
+    ``OSError("cannot read from timed out object")``, so the connection is
+    of no further use. A caller that caught the timeout inside its session
+    leaves such a connection cached; this is how the pool notices.
+    """
+    raw = getattr(getattr(getattr(client, "_imap", None), "file", None), "raw", None)
+    return getattr(raw, "_timeout_occurred", False) is True
+
+
 POOL_IDLE_TIMEOUT_S: float = 270.0
 """Default pool idle threshold. iCloud and most providers drop IMAP
 sessions after ~30 min idle. 270s = 4.5 min keeps us comfortably under
@@ -173,9 +185,9 @@ class ImapConnectionPool:
 
         with self._cache_lock:
             entry = self._cache.get(key)
-            stale = (
-                entry is not None
-                and time.monotonic() - entry.last_used > self._idle_timeout_s
+            stale = entry is not None and (
+                time.monotonic() - entry.last_used > self._idle_timeout_s
+                or _read_timed_out(entry.client)
             )
             if entry is None or stale:
                 if entry is not None:

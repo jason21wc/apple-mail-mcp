@@ -133,6 +133,21 @@ class TestCommitTool:
         assert out["error_type"] == "max_count_exceeded"
         assert _no_writes(world)
 
+    async def test_a_commit_that_fails_outright_says_nothing_was_filed(
+        self, world: World
+    ) -> None:
+        pid = (await _preview(world))["preview_id"]
+        world.gmail.fail["fetch"] = OSError("cannot read from timed out object")
+        out = await server.commit_transfer_by_list(pid, max_count=10)
+        assert out["success"] is False
+        assert out["error_type"] == "imap_error"
+        assert "No message was copied" in out["nothing_changed"]
+        assert _no_writes(world)
+        # The preview is still held, so the same call can simply be made again.
+        del world.gmail.fail["fetch"]
+        again = await server.commit_transfer_by_list(pid, max_count=10)
+        assert again["transferred"] == 2
+
     async def test_a_message_needing_attention_is_marked_untrusted(
         self, world: World
     ) -> None:

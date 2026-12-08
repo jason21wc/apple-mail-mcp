@@ -36,6 +36,7 @@ import hashlib
 import io
 import re
 import secrets
+import statistics
 import threading
 import time
 from collections import Counter
@@ -45,6 +46,8 @@ from datetime import datetime, timezone
 from email.parser import BytesHeaderParser
 from pathlib import Path
 from typing import Any
+
+from imapclient.exceptions import IMAPClientAbortError
 
 from . import query_moves as qm
 from .cross_account_filing import _gmail_label
@@ -105,6 +108,10 @@ _DRAFT_NAMES = frozenset({"drafts", "draft"})
 _SOURCE_ITEMS = ["ENVELOPE", "RFC822.SIZE", "FLAGS", "X-GM-MSGID"]
 _APPENDUID_RE = re.compile(rb"APPENDUID (\d+) (\d+)")
 _BODY = b"BODY[]"
+_BROKEN_CONNECTION = (OSError, IMAPClientAbortError)
+"""Errors that mean a connection died, not that a server refused something.
+Leaving a session by way of one makes the pool drop that connection, so a
+second try gets new ones."""
 
 
 # ------------------------------------------------------------ the list file
@@ -165,13 +172,17 @@ def _read_row(
         )
     row = Row(
         line=line,
-        mailbox=_name(cells.get("source_mailbox"), line, "source_mailbox"),
+        mailbox=_name(
+            cells.get("source_mailbox"), line, "source_mailbox", as_written=True
+        ),
         uidvalidity=_whole(cells.get("uidvalidity"), line, "uidvalidity"),
         uid=_whole(cells.get("uid"), line, "uid"),
         message_id=_bare_id(
             _name(cells.get("message_id"), line, "message_id", MESSAGE_ID_LIMIT)
         ),
-        destination=_name(cells.get("dest_mailbox"), line, "dest_mailbox"),
+        destination=_name(
+            cells.get("dest_mailbox"), line, "dest_mailbox", as_written=True
+        ),
     )
     if not row.message_id:
         raise ValueError(f"line {line}: message_id is empty")
@@ -354,6 +365,8 @@ class Item:
     # The destination's copy reports another size. Sizes are not proof
     # either way: the commit compares the bytes.
     size_differs: bool = False
+    # What the destination reports for each message with this Message-ID.
+    held_sizes: tuple[int, ...] = ()
 
 
 @dataclass
@@ -514,6 +527,7 @@ def _read_destination(
                 row=row, size=size, gmail_id=int(data[b"X-GM-MSGID"]),
                 already=bool(sizes),
                 size_differs=bool(sizes) and size not in (sizes or []),
+                held_sizes=tuple(sizes or ()),
             ))
     return items, unreached, missing
 
@@ -537,12 +551,23 @@ def preview(
         _reject_control_chars(row.mailbox, "source_mailbox")
         _reject_control_chars(row.destination, "dest_mailbox")
     _refuse_one_login(source, destination)
-    timer = _Clock(started=clock(), seconds=time_budget, now=clock)
-    left_out = _Tally()
-    with source._session() as src, destination._session() as dst:
-        _check_servers(source, src, destination, dst)
-        live, unreached = _read_source(src, rows, left_out, timer)
-        items, more_unreached, missing = _read_destination(dst, live, left_out, timer)
+    for attempt in (1, 2):
+        # A preview only reads, so a connection that died is simply replaced
+        # and everything read again from the start.
+        timer = _Clock(started=clock(), seconds=time_budget, now=clock)
+        left_out = _Tally()
+        try:
+            with source._session() as src, destination._session() as dst:
+                _check_servers(source, src, destination, dst)
+                live, unreached = _read_source(src, rows, left_out, timer)
+                items, more_unreached, missing = _read_destination(
+                    dst, live, left_out, timer
+                )
+        except _BROKEN_CONNECTION:
+            if attempt == 2:
+                raise
+            continue
+        break
     unreached.extend(more_unreached)
     # Worked in the order of the list, one source mailbox at a time.
     items.sort(key=lambda item: item.row.line)
@@ -572,7 +597,49 @@ def preview(
     }
     if missing:
         result["missing_destination_mailboxes"] = sorted(missing)[:UID_LIST_LIMIT]
+    result.update(_size_gaps(items))
     return result
+
+
+def _size_gaps(items: list[Item]) -> dict[str, Any]:
+    """How far each differing destination copy is from its original, in bytes.
+
+    ``gap`` is the destination's size minus the source's, for the copy
+    closest in size. A few bytes either way points at headers or line
+    endings; a copy smaller by kilobytes or more points at lost content.
+    Sizes are what each server reports, so this is a guide, not proof.
+    """
+    listed: list[dict[str, Any]] = []
+    gaps: list[int] = []
+    largest_percent = 0.0
+    for item in items:
+        if not item.size_differs:
+            continue
+        known = [size for size in item.held_sizes if size >= 0]
+        gap = min((size - item.size for size in known), key=abs, default=None)
+        if len(listed) < UID_LIST_LIMIT:
+            listed.append({
+                "source_mailbox": item.row.mailbox, "uid": item.row.uid,
+                "dest_mailbox": item.row.destination, "source_size": item.size,
+                "destination_sizes": sorted(known), "gap": gap,
+            })
+        if gap is not None:
+            gaps.append(gap)
+            if item.size:
+                largest_percent = max(largest_percent, abs(gap) * 100 / item.size)
+    if not listed:
+        return {}
+    report: dict[str, Any] = {"destination_size_gaps": listed}
+    if gaps:
+        report["destination_size_gap_summary"] = {
+            "destination_smaller": sum(1 for gap in gaps if gap < 0),
+            "destination_larger": sum(1 for gap in gaps if gap > 0),
+            "smallest_gap": min(gaps),
+            "median_gap": int(statistics.median_high(gaps)),
+            "largest_gap": max(gaps),
+            "largest_gap_percent": round(largest_percent, 1),
+        }
+    return report
 
 
 # ------------------------------------------------------------------- commit
@@ -837,21 +904,30 @@ def commit(
     timer = _Clock(started=clock(), seconds=time_budget, now=clock)
     outcomes: list[dict[str, Any]] = []
     error: Exception | None = None
-    try:
-        with (
-            _destination_lock(entry.destination_identity, lock_dir),
-            source._session() as src,
-            destination._session() as dst,
-        ):
-            all_mail = _check_servers(source, src, destination, dst)
-            _work(src, dst, entry, all_mail, timer, outcomes, receipts_path)
-    except Exception as exc:  # noqa: BLE001
-        # Leaving the sessions by way of the error lets each drop a
-        # connection that may be broken. What was already done still has to
-        # be reported: labels may have come off before the error.
-        if not outcomes:
-            raise
-        error = exc
+    for attempt in (1, 2):
+        try:
+            with (
+                _destination_lock(entry.destination_identity, lock_dir),
+                source._session() as src,
+                destination._session() as dst,
+            ):
+                all_mail = _check_servers(source, src, destination, dst)
+                _work(src, dst, entry, all_mail, timer, outcomes, receipts_path)
+        except Exception as exc:  # noqa: BLE001
+            # Leaving the sessions by way of the error lets each drop a
+            # connection that may be broken. What was already done still has
+            # to be reported: labels may have come off before the error.
+            if outcomes:
+                error = exc
+            elif attempt == 1 and isinstance(exc, _BROKEN_CONNECTION):
+                # No row has been started (a started row is always in
+                # ``outcomes``), so nothing has been copied or changed and
+                # the call can start over on new connections. Once a row has
+                # been started it never is: its copy may have landed.
+                continue
+            else:
+                raise
+        break
     return _report(store, preview_id, entry, outcomes, error)
 
 

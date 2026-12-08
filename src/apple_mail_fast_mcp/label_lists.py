@@ -194,9 +194,18 @@ def _whole(text: str | None, line: int, column: str) -> int:
     return int(value)
 
 
-def _name(text: str | None, line: int, column: str, limit: int = NAME_LIMIT) -> str:
-    value = _csv_uncell((text or "").strip())
-    if not value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+def _name(
+    text: str | None, line: int, column: str, limit: int = NAME_LIMIT,
+    *, as_written: bool = False,
+) -> str:
+    """One cell holding a name.
+
+    ``as_written`` keeps spaces at either end. A mailbox can be named with
+    one (" Project Support"), and trimming it names a mailbox that does not
+    exist.
+    """
+    value = _csv_uncell(text or "") if as_written else _csv_uncell((text or "").strip())
+    if not value.strip() or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
         raise ValueError(f"line {line}: {column} is empty or has control characters")
     if len(value) > limit:
         raise ValueError(f"line {line}: {column} is too long")
@@ -270,7 +279,9 @@ def read_list(path: Path) -> list[Row]:
                     _name(cells.get("message_id"), line, "message_id", MESSAGE_ID_LIMIT)
                 ),
                 copy_account=_name(cells.get("copy_account"), line, "copy_account"),
-                copy_mailbox=_name(cells.get("copy_mailbox"), line, "copy_mailbox"),
+                copy_mailbox=_name(
+                    cells.get("copy_mailbox"), line, "copy_mailbox", as_written=True
+                ),
                 copy_uidvalidity=_whole(
                     cells.get("copy_uidvalidity"), line, "copy_uidvalidity"
                 ),
