@@ -147,6 +147,10 @@ OPERATION_TIERS: dict[str, str] = {
     # MOVE per call.
     "preview_move_by_list": "expensive_ops",
     "commit_move_by_list": "expensive_ops",
+    # File a listed set from Gmail into another account (fork-local):
+    # bounded reads / a bounded number of appends per call.
+    "preview_transfer_by_list": "expensive_ops",
+    "commit_transfer_by_list": "expensive_ops",
     "create_mailbox": "expensive_ops",
     "update_mailbox": "expensive_ops",
     "delete_mailbox": "expensive_ops",
@@ -443,6 +447,8 @@ ACCOUNT_GATED_OPERATIONS = {
     "commit_add_label",
     "preview_move_by_list",
     "commit_move_by_list",
+    "preview_transfer_by_list",
+    "commit_transfer_by_list",
 }
 
 SEND_OPERATIONS = {

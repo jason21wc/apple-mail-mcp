@@ -19,8 +19,8 @@ Every tool ships with the per-tool annotations the MCP 2025-03 spec defines so h
 
 **Classification:**
 
-- **Read-only:** `list_accounts`, `list_mailboxes`, `list_rules`, `list_templates`, `search_messages`, `get_messages`, `get_thread`, `get_statistics`, `preview_move_by_query`, `preview_attachment_export`, `preview_add_label`, `preview_move_by_list`, `get_attachment_content`, `get_template`, `render_template`. All have `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`.
-- **Mutating destructive:** `update_message`, `update_mailbox`, `update_rule`, `update_draft`, `delete_draft`, `delete_mailbox`, `delete_messages`, `delete_rule`, `delete_template`, `save_attachments`, `save_template`, `commit_move_by_query`, `commit_move_by_list`, `commit_attachment_export`. All have `destructiveHint=true`, and `idempotentHint=true` except `commit_move_by_query`, `commit_move_by_list` and `commit_attachment_export` (each call works through the next slice of a preview). `save_attachments`, `save_template` and `commit_attachment_export` are here because an overwrite option can replace files the caller did not create — the annotation describes capability, not the default path, which refuses to clobber. `commit_attachment_export` writes files only; it never changes mail.
+- **Read-only:** `list_accounts`, `list_mailboxes`, `list_rules`, `list_templates`, `search_messages`, `get_messages`, `get_thread`, `get_statistics`, `preview_move_by_query`, `preview_attachment_export`, `preview_add_label`, `preview_move_by_list`, `preview_transfer_by_list`, `get_attachment_content`, `get_template`, `render_template`. All have `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`.
+- **Mutating destructive:** `update_message`, `update_mailbox`, `update_rule`, `update_draft`, `delete_draft`, `delete_mailbox`, `delete_messages`, `delete_rule`, `delete_template`, `save_attachments`, `save_template`, `commit_move_by_query`, `commit_move_by_list`, `commit_transfer_by_list`, `commit_attachment_export`. All have `destructiveHint=true`, and `idempotentHint=true` except `commit_move_by_query`, `commit_move_by_list`, `commit_transfer_by_list` and `commit_attachment_export` (each call works through the next slice of a preview). `save_attachments`, `save_template` and `commit_attachment_export` are here because an overwrite option can replace files the caller did not create — the annotation describes capability, not the default path, which refuses to clobber. `commit_attachment_export` writes files only; it never changes mail.
 - **Mutating additive:** `create_mailbox`, `create_draft`, `create_rule`, `commit_add_label`. All have `destructiveHint=false`. Idempotent except `create_draft` and `create_rule` (each call may create a new entity). `commit_add_label` only adds a Gmail label, and adding it again changes nothing.
 
 Counts are deliberately omitted — they are derivable and go stale. `make eval-descriptions` regenerates the authoritative list.
@@ -1252,6 +1252,138 @@ Move the messages a `preview_move_by_list` result is holding. Fork-local.
 - Moving to a Trash mailbox asks the user to confirm first, on the same terms as `delete_messages`. A folder such as `_To Delete` is an ordinary mailbox and does not prompt; `max_count` is the bound.
 
 **Error Types:** `preview_not_found`, `max_count_exceeded`, `selection_stale` (the account now resolves to a different server or login), `commit_in_progress`, `journal_unreadable`, `unsupported_account`, `imap_required`, `confirmation_required` / `cancelled` (Trash destination), `imap_error` (`outcome: "failed"`, with the counts so far).
+
+---
+
+### preview_transfer_by_list
+
+Check a list of messages to file from a Gmail account into mailboxes of another account, one destination per row. **Changes nothing.** Fork-local.
+
+Use it with `commit_transfer_by_list` to file listed messages out of a Gmail label. The copy goes from one mail server straight to the other, so it does not depend on Mail having the message (for a label with tens of thousands of messages, `update_message` cannot find them). To move duplicates aside inside one account, use `preview_move_by_list`.
+
+**The list file.** A CSV file on this Mac (`.csv`, full path, 5 MB and 2,000 rows at most, UTF-8). Columns, others ignored:
+
+| Column | Meaning |
+|--------|---------|
+| `source_account` | The Gmail account. Must be the call's `source_account` (name or UUID) |
+| `source_mailbox` | The label the message is under. `INBOX` is accepted: the message is archived (leaves the inbox, stays in All Mail) |
+| `uidvalidity` | The mailbox's UIDVALIDITY when the list was made |
+| `uid` | The message's uid in `source_mailbox` |
+| `message_id` | Its Message-ID. The live message must carry it |
+| `dest_account` | Must be the call's `account` (name or UUID) |
+| `dest_mailbox` | The mailbox it is filed into. Must already exist |
+
+The whole file is refused (`validation_error`, naming the line) when it is badly built: a row listed twice, one message with two destinations, two rows sending the same Message-ID to the same mailbox, an empty `message_id`, one mailbox with two `uidvalidity` values, a source that is Drafts, Trash, Junk or a Gmail system folder, or a destination that is Drafts, Trash or Junk.
+
+**Which accounts.** The source must be Gmail-hosted with All Mail visible over IMAP: only there can a message leave a label without being deleted. The destination must be a different login and not Gmail. Anything else is `unsupported_account`.
+
+**Parameters:**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `source_account` | string | Yes | - | The Gmail account the messages are in (name or UUID) |
+| `account` | string | Yes | - | The account they are filed into (name or UUID) |
+| `list_file` | string | Yes | - | Full path of the CSV file |
+| `read_status` | boolean | No | keep | Omit to keep each message's read state. `true` or `false` sets it on the copies. The source's read state is never changed |
+
+**Returns:**
+
+```json
+{
+  "success": true,
+  "rows": 123,
+  "to_copy": 118,
+  "already_in_destination": 2,
+  "to_work": 120,
+  "destination_size_differs": 0,
+  "destinations": {"Taxes/2023": 80, "Taxes/2024": 40},
+  "left_out": {"stale": 1, "size_unknown": 0, "too_large": 1, "no_gmail_id": 0, "id_not_searchable": 0, "destination_missing": 1},
+  "left_out_uids": {"stale": [{"source_mailbox": "Restored 2026-11-16", "uid": 88}]},
+  "missing_destination_mailboxes": ["Taxes/2025"],
+  "rows_not_reached": 0,
+  "preview_id": "…",
+  "expires_in_seconds": 900
+}
+```
+
+- `to_copy`: in the source, not yet in the destination.
+- `already_in_destination`: the destination already holds the same Message-ID. The commit compares the two byte for byte and, only if they match, removes the label. It never copies a second one.
+- `destination_size_differs`: how many of those report another size than the original. Reported sizes are not proof either way, so they are held; expect `copy_differs` for them at commit, with nothing copied or removed.
+- `left_out` reasons: `stale` (the uid is gone, marked deleted, or now a different message), `size_unknown`, `too_large` (over 25 MB: file those by hand), `no_gmail_id`, `id_not_searchable` (the Message-ID header is not written as `<id>`, or holds characters an IMAP search cannot carry; the destination could not be searched for it afterwards, so a repeat run could copy it twice: file it by hand), `destination_missing` (mailboxes are never created).
+- `rows_not_reached`: time ran out (about 20 seconds) before these were checked. Commit what is held, then preview again; they are not known to fail.
+- The preview is held in memory for 15 minutes. A server restart drops it; preview again.
+
+**Error Types:** `validation_error`, `unsupported_account`, `selection_stale` (a source mailbox's UIDVALIDITY is not the list's), `imap_required` (with `setup_command` when an account has no stored IMAP password), `account_not_found`, `imap_error`.
+
+---
+
+### commit_transfer_by_list
+
+File the messages a `preview_transfer_by_list` result is holding. Fork-local.
+
+**The label comes off only after the copy is proven.** For each message, in order:
+
+1. It is checked again in the source, in chunks of 10, immediately before the chunk is worked.
+2. Its bytes are fetched without marking it read. They must carry the row's Message-ID.
+3. The destination mailbox is searched for that Message-ID now. If it is not there, the message is appended with its received date, flagged state and read state.
+4. The copy is read back from the destination server and must equal the original byte for byte (length and SHA-256). Sizes reported by the two servers are not relied on.
+5. Only then is the label removed: the message is found in All Mail by its Gmail id and that one label is taken off.
+6. A line is appended to `~/.apple_mail_mcp/query_move_receipts.jsonl` with both logins, both mailboxes, the uid, the Gmail id, the Message-ID, the destination uid, the size and the state. With the Gmail id, putting a label back is one step.
+
+**Nothing is deleted anywhere.** No delete flag, no expunge, no Trash. The original stays in the Gmail account's All Mail with its other labels. The worst case is a confirmed copy in the destination with the label still on the original, and it is reported.
+
+**Running the same list again is safe.** There is no journal: every step is worked out again from the two servers, and a message already in its destination is not copied a second time. One transfer at a time runs into a destination account, across server processes; a second call gets `commit_in_progress`.
+
+Each call works for about 20 seconds; call again with the same `preview_id` until `outcome` is `"complete"`. A message over 5 MB is handled in a call of its own.
+
+**An error ends the call, not the report.** If a server fails after some messages were handled, the answer still carries their counts, plus `stopped_by_error`. The connection that failed is dropped. Call again for the rest.
+
+**Parameters:**
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `preview_id` | string | Yes | - | From `preview_transfer_by_list`. Valid for 15 minutes, renewed by each call |
+| `max_count` | integer | Yes | - | The most messages this whole transfer may involve, from what the user approved. If the preview holds more, nothing is filed |
+
+**Returns:**
+
+```json
+{
+  "success": true,
+  "outcome": "more",
+  "worked": 14,
+  "remaining": 106,
+  "total": 120,
+  "transferred": 13,
+  "already_in_destination": 0,
+  "copied_label_not_removed": 0,
+  "copy_differs": 0,
+  "skipped": 1,
+  "unknown": 0,
+  "needs_attention": [{"source_mailbox": "Restored 2026-11-16", "uid": 88, "dest_mailbox": "Taxes/2023", "state": "skipped", "detail": "No longer passes the check: stale."}]
+}
+```
+
+| State | What happened | What to do |
+|-------|---------------|------------|
+| `transferred` | Copied, confirmed identical, label removed | Nothing |
+| `already_in_destination` | An identical copy was already there; label removed, nothing copied | Nothing |
+| `copied_label_not_removed` | The copy is confirmed; the label could not be removed | Run the list again later |
+| `copy_differs` | The copy read back is not identical. The original is untouched | Look at the copy by hand. A repeat run does not copy again |
+| `skipped` | Changed since the preview. Untouched | Check the row |
+| `unknown` | An error stopped this message part-way, and the call ended there | Preview again to see where it stands |
+
+**Limits.**
+
+- Not run against live servers yet. Three things are assumed and are settled by a first small run: that the destination stores an appended message byte for byte (if not, every row comes back `copy_differs` with the originals untouched), that its search shows an appended message at once, and that Gmail keeps a message in All Mail when its last label is removed.
+- If an append's reply is lost and the destination's search does not show the message yet, a repeat run could add a second copy. Never a loss.
+- A message that takes longer to fetch or append than the connection allows is reported `unknown`, never half-filed.
+- If a call errors or times out, do not assume nothing happened: preview again and compare.
+- The lock covers these tools only. Do not file the same messages into the same mailbox with `update_message` at the same moment.
+- Trash and Junk are recognised by name, not by the server's own marking.
+- `MAIL_TEST_MODE` allows one test account, and these tools need two different ones, so they are refused in test mode.
+
+**Error Types:** `preview_not_found`, `max_count_exceeded`, `selection_stale` (an account now resolves to a different server or login), `commit_in_progress`, `unsupported_account`, `imap_required`, `imap_error`.
 
 ---
 

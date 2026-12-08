@@ -37,6 +37,7 @@ READ_ONLY_TOOLS: set[str] = {
     "preview_attachment_export",
     "preview_add_label",
     "preview_move_by_list",
+    "preview_transfer_by_list",
     "get_attachment_content",
     "get_template",
     "render_template",
@@ -47,6 +48,8 @@ DESTRUCTIVE_TOOLS: set[str] = {
     "update_message",
     "commit_move_by_query",
     "commit_move_by_list",
+    # Takes a label off the original once the copy is confirmed.
+    "commit_transfer_by_list",
     "update_mailbox",
     "update_rule",
     "update_draft",
@@ -76,6 +79,7 @@ MUTATING_TOOLS = DESTRUCTIVE_TOOLS | ADDITIVE_TOOLS
 NON_IDEMPOTENT_TOOLS: set[str] = {
     "commit_move_by_query",  # each call moves the next slice of the preview
     "commit_move_by_list",  # likewise
+    "commit_transfer_by_list",  # likewise
     "commit_attachment_export",  # each call exports the next slice
     "update_draft",   # retries can create/send again when the original is retained
     "create_draft",   # each call may create a new draft

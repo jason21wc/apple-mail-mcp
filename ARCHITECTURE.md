@@ -220,6 +220,25 @@ filter and cannot say "this one, because that one stays".
 - **The list cannot name both copies.** A keep copy that is itself a row to
   move is refused when the file is read.
 
+`preview_transfer_by_list` and `commit_transfer_by_list`
+(`list_transfers.py`, 2026-12-07). The job behind them: filing listed
+messages out of a 20,000-message Gmail label into named folders of another
+account, one destination per row. `update_message` has to find each message
+inside Mail first, and that lookup fails for a label this size.
+
+- **Server to server.** The message is fetched from Gmail by uid and
+  appended to the destination. Mail is not involved, so the answer comes
+  from the destination server itself, not from Mail's schedule.
+- **Proven before the label comes off.** The copy is read back and compared
+  byte for byte. Only then is the one label removed, through All Mail by
+  Gmail id. Nothing is deleted.
+- **No journal.** Every step is worked out again from the two servers; the
+  destination is searched for the Message-ID before each append. One
+  transfer per destination account at a time, held by a file lock.
+- Fork-local for the same reason as the list move (ADR-2). Cross-account
+  `update_message` still copies through Mail; moving it onto this core is a
+  recorded follow-up, after this has run live.
+
 Everything else the fork once carried has converged into upstream and been
 dropped. Fork infrastructure that is not a behavior change: governance
 integration, the attachment-retrieval skill, and

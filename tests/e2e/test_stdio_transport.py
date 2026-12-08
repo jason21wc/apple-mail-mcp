@@ -50,6 +50,8 @@ EXPECTED_TOOLS = {
     "commit_add_label",
     "preview_move_by_list",
     "commit_move_by_list",
+    "preview_transfer_by_list",
+    "commit_transfer_by_list",
     "save_attachments",
     "get_attachment_content",
     "create_mailbox",
