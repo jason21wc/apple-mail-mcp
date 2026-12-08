@@ -26,6 +26,7 @@ from . import (
     cross_account_filing,
     label_lists,
     list_moves,
+    list_transfers,
     query_moves,
     search_summary,
 )
@@ -3314,6 +3315,224 @@ async def commit_move_by_list(
         if result["outcome"] == "failed":
             return {"success": False, "error_type": "imap_error", **result}
         return {"success": True, **result}
+    except Exception as e:
+        return _query_move_error(operation, e)
+
+
+_list_transfer_store = list_transfers.Store()
+
+
+@_tool(
+    {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": True, "idempotentHint": True}
+)
+async def preview_transfer_by_list(
+    source_account: str,
+    account: str,
+    list_file: str,
+    read_status: bool | None = None,
+) -> dict[str, Any]:
+    """Check a list of messages to file from a Gmail account into folders of
+    another account, one destination per row. Changes nothing.
+
+    Use with ``commit_transfer_by_list`` to file listed messages out of a
+    Gmail label into another account's mailboxes. The copy goes from one
+    mail server straight to the other, so it does not depend on Mail having
+    the message. The source must be a Gmail account (only there can a
+    message leave a label without being deleted); the destination must be a
+    different, non-Gmail account. To move duplicates aside inside one
+    account, use ``preview_move_by_list`` instead. A row whose source is
+    ``INBOX`` is archived: it leaves the inbox and stays in All Mail.
+
+    The list is a CSV file on this Mac with these columns (others are
+    ignored): ``source_account``, ``source_mailbox``, ``uidvalidity``,
+    ``uid``, ``message_id``, ``dest_account``, ``dest_mailbox``. Every row
+    must name the same two accounts as the call (name or UUID). The whole
+    file is refused if it is badly built: a row listed twice, one message
+    with two destinations, two rows sending the same Message-ID to the same
+    mailbox, an empty ``message_id``, one mailbox with two ``uidvalidity``
+    values, a source that is Drafts, Trash, Junk or a Gmail system folder,
+    or a destination that is Drafts, Trash or Junk. Up to 2,000 rows.
+
+    Args:
+        source_account: The Gmail account the messages are in (name or UUID).
+        account: The account they are filed into (name or UUID).
+        list_file: Full path of the CSV file (``.csv``, 5 MB at most).
+        read_status: Omit to keep each message's read state. ``true`` or
+            ``false`` sets it on the copies. The source is never changed.
+
+    Returns:
+        ``rows``; ``to_copy`` (in the source, not yet in the destination);
+        ``already_in_destination`` (the destination already holds the same
+        Message-ID: commit compares the two byte for byte and, only if they
+        match, removes the label; it never copies a second one);
+        ``destination_size_differs`` (how many of those report another size
+        than the original: expect ``copy_differs`` for them at commit);
+        ``to_work`` (what a commit would handle); ``destinations`` (count per
+        destination mailbox); ``left_out`` (counts by reason) and
+        ``left_out_uids`` (mailbox and uid of up to 200 rows per reason).
+        Reasons: ``stale`` (the uid is gone, marked deleted, or now a
+        different message), ``size_unknown``, ``too_large`` (over 25 MB:
+        file those by hand), ``no_gmail_id``, ``id_not_searchable`` (the
+        Message-ID is written in a form the destination could not be
+        searched for afterwards, so a repeat run could copy it twice: file
+        it by hand) and ``destination_missing`` (the mailbox does not
+        exist; mailboxes are never created, see
+        ``missing_destination_mailboxes``). ``rows_not_reached``
+        (time ran out before these were checked: commit what is held, then
+        preview again; they are NOT known to fail); ``preview_id`` (null
+        when nothing is held) and ``expires_in_seconds``.
+    """
+    operation = "preview_transfer_by_list"
+    try:
+        # Both accounts must pass: mail changes in each.
+        safety_err = check_test_mode_safety(
+            "preview_transfer_by_list", account=source_account
+        ) or check_test_mode_safety("preview_transfer_by_list", account=account)
+        if safety_err:
+            return safety_err
+        rate_err = check_rate_limit(
+            operation, {"source_account": source_account, "account": account}
+        )
+        if rate_err:
+            return rate_err
+
+        try:
+            list_path = Path(list_file).expanduser()
+        except RuntimeError:
+            raise ValueError("list_file must be a full path") from None
+        # In a worker thread: reading the file and both servers blocks.
+        result = await asyncio.to_thread(
+            list_transfers.preview,
+            query_moves.connector_for(mail, source_account),
+            query_moves.connector_for(mail, account),
+            _list_transfer_store,
+            source_account=source_account,
+            account=account,
+            list_file=list_path,
+            read_status=read_status,
+            same_account=mail._same_account,
+        )
+        operation_logger.log_operation(
+            operation,
+            {
+                "source_account": source_account,
+                "account": account,
+                "rows": result["rows"],
+                "to_work": result["to_work"],
+            },
+            "success",
+        )
+        # Mailbox names in the answer come from the file and the servers.
+        return _mark_untrusted({"success": True, **result}, has_content=True)
+    except Exception as e:
+        return _query_move_error(operation, e, account)
+
+
+@_tool(
+    {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": True, "idempotentHint": False},
+    mutating=True,
+)
+async def commit_transfer_by_list(
+    preview_id: str,
+    max_count: int,
+) -> dict[str, Any]:
+    """File the messages a ``preview_transfer_by_list`` result is holding.
+
+    For each message: it is checked again in the source, fetched, and
+    appended to its destination mailbox with its received date, flag and
+    read state, unless that mailbox already holds it. The copy is then read
+    back from the destination server and must equal the original byte for
+    byte. Only after that is the source label removed. Nothing is deleted
+    anywhere: no delete flag, no expunge, no Trash; the original stays in
+    the Gmail account's All Mail with its other labels.
+
+    Each call works for about 20 seconds and then returns; when ``outcome``
+    is ``"more"``, call again with the same ``preview_id`` until it is
+    ``"complete"``. A message over 5 MB is handled in a call of its own. If
+    a call errors or times out, do not assume nothing happened: preview
+    again and compare. Running the same list again is safe: a message
+    already in its destination is not copied a second time.
+
+    Args:
+        preview_id: From ``preview_transfer_by_list``. Valid for 15 minutes,
+            renewed by each call.
+        max_count: The most messages this whole transfer may involve. If the
+            preview holds more, nothing is filed. Set it from what the user
+            approved, not from the preview's own count.
+
+    Returns:
+        ``outcome`` (``"more"`` or ``"complete"``); ``worked`` (this call);
+        ``remaining``; ``total``; and one count per state:
+
+        - ``transferred``: copied, confirmed identical, label removed.
+        - ``already_in_destination``: an identical copy was already there;
+          label removed, nothing copied.
+        - ``copied_label_not_removed``: the copy is confirmed but the label
+          could not be removed. The message is in both places; run the list
+          again later.
+        - ``copy_differs``: the copy read back is not identical to the
+          original. The original is untouched; look at the copy by hand. A
+          repeat run does not copy again.
+        - ``skipped``: no longer passed the check (changed since the
+          preview). Untouched.
+        - ``unknown``: an error stopped this message part-way, and the call
+          ended there. A label is only removed after a confirmed copy.
+          Preview again to see where it stands.
+
+        ``needs_attention`` lists every message not in the first two states,
+        with ``source_mailbox``, ``uid``, ``dest_mailbox``, ``state`` and
+        ``detail``. ``stopped_by_error`` is present when an error ended the
+        call after some messages were handled: the counts are still true;
+        call again.
+    """
+    operation = "commit_transfer_by_list"
+    try:
+        entry = _list_transfer_store.get(preview_id)
+
+        safety_err = check_test_mode_safety(
+            "commit_transfer_by_list", account=entry.source_account
+        ) or check_test_mode_safety("commit_transfer_by_list", account=entry.account)
+        if safety_err:
+            return safety_err
+        rate_err = check_rate_limit(
+            operation,
+            {"source_account": entry.source_account, "account": entry.account},
+        )
+        if rate_err:
+            return rate_err
+
+        result = await asyncio.to_thread(
+            list_transfers.commit,
+            query_moves.connector_for(mail, entry.source_account),
+            query_moves.connector_for(mail, entry.account),
+            _list_transfer_store,
+            preview_id=preview_id,
+            max_count=max_count,
+            receipts_path=_query_move_receipts_path(),
+            lock_dir=_query_move_home(),
+        )
+        # Mail has already changed. A logging failure must not replace that
+        # result with an error the caller would read as "nothing happened".
+        try:
+            operation_logger.log_operation(
+                operation,
+                {
+                    "source_account": entry.source_account,
+                    "account": entry.account,
+                    "worked": result["worked"],
+                    "transferred": result["transferred"],
+                    "remaining": result["remaining"],
+                    "outcome": result["outcome"],
+                },
+                "success",
+            )
+        except Exception as log_exc:  # noqa: BLE001
+            logger.error("commit_transfer_by_list audit log failed: %s", log_exc)
+            result["audit_log_error"] = str(log_exc)
+        return _mark_untrusted(
+            {"success": True, **result},
+            has_content=bool(result.get("needs_attention")),
+        )
     except Exception as e:
         return _query_move_error(operation, e)
 

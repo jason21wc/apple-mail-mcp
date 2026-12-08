@@ -36,6 +36,7 @@ from tests.unit.test_label_lists import _write as _write_label_list
 from tests.unit.test_list_moves import ACCOUNT as LIST_MOVE_ACCOUNT
 from tests.unit.test_list_moves import DEST as LIST_MOVE_DEST
 from tests.unit.test_list_moves import World as ListMoveWorld
+from tests.unit.test_list_transfers import World as TransferWorld
 from tests.unit.test_query_moves import FakeConnector, _client
 
 pytestmark = pytest.mark.e2e
@@ -69,6 +70,9 @@ EXPECTED_TOOLS = {
     # Move a listed set of duplicates (fork-local)
     "preview_move_by_list",
     "commit_move_by_list",
+    # File a listed set from Gmail into another account (fork-local)
+    "preview_transfer_by_list",
+    "commit_transfer_by_list",
     "save_attachments",
     "create_mailbox",
     "update_mailbox",
@@ -152,6 +156,11 @@ class TestToolRegistration:
                 {"account", "list_file", "destination_mailbox"},
             ),
             ("commit_move_by_list", {"preview_id", "max_count"}),
+            (
+                "preview_transfer_by_list",
+                {"source_account", "account", "list_file"},
+            ),
+            ("commit_transfer_by_list", {"preview_id", "max_count"}),
             ("delete_draft", {"draft_id"}),
         ],
     )
@@ -187,6 +196,11 @@ _LABEL_LIST = "__LABEL_LIST__"
 # And for the list-move tools (``list_move_preview_id`` fixture).
 _LIST_MOVE_PREVIEW_ID = "__LIST_MOVE_PREVIEW_ID__"
 _LIST_MOVE_LIST = "__LIST_MOVE_LIST__"
+_TRANSFER_PREVIEW_ID = "__TRANSFER_PREVIEW_ID__"
+_TRANSFER_LIST = "__TRANSFER_LIST__"
+# Names no other fixture routes.
+TRANSFER_SOURCE = "TransferGmail"
+TRANSFER_DEST = "TransferFiled"
 
 
 # (tool_name, call_args, connector_method, connector_return_value)
@@ -325,6 +339,22 @@ INVOCATION_CASES: list[tuple[str, dict[str, Any], str | None, Any]] = [
     (
         "commit_move_by_list",
         {"preview_id": _LIST_MOVE_PREVIEW_ID, "max_count": 10},
+        None,
+        None,
+    ),
+    (
+        "preview_transfer_by_list",
+        {
+            "source_account": TRANSFER_SOURCE,
+            "account": TRANSFER_DEST,
+            "list_file": _TRANSFER_LIST,
+        },
+        None,
+        None,
+    ),
+    (
+        "commit_transfer_by_list",
+        {"preview_id": _TRANSFER_PREVIEW_ID, "max_count": 10},
         None,
         None,
     ),
@@ -490,6 +520,30 @@ class TestToolInvocation:
         monkeypatch.setattr(server, "_list_move_store", world.store)
         return str(world.preview()["preview_id"])
 
+    @pytest.fixture
+    def transfer_preview_id(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, list_move_preview_id: str
+    ) -> str:
+        """Back the transfer tools with a pretend Gmail and a pretend second
+        account holding two listed messages, write their list file, and seed
+        one preview. Other accounts keep the earlier fixtures' connector."""
+        home = tmp_path / "transfer"
+        home.mkdir()
+        world = TransferWorld(home, TRANSFER_SOURCE, TRANSFER_DEST)
+        world.add(11, "a@x")
+        world.add(12, "b@x")
+        connectors = {TRANSFER_SOURCE: world.gmail, TRANSFER_DEST: world.icloud}
+        earlier = query_moves.connector_for
+        monkeypatch.setattr(
+            query_moves, "connector_for",
+            lambda mail, account: connectors.get(account) or earlier(mail, account),
+        )
+        monkeypatch.setattr(server, "_list_transfer_store", world.store)
+        monkeypatch.setattr(
+            server.mail, "_same_account", lambda a, b: a == b, raising=False
+        )
+        return str(world.preview()["preview_id"])
+
     @pytest.mark.parametrize(
         "tool_name,call_args,connector_method,connector_return",
         INVOCATION_CASES,
@@ -507,6 +561,7 @@ class TestToolInvocation:
         export_preview_id: str,
         label_preview_id: str,
         list_move_preview_id: str,
+        transfer_preview_id: str,
     ) -> None:
         mock_mail.max_attachment_bytes = 100 * 1024 * 1024
         # Materialize tmp_path-dependent sentinels. save_attachments requires
@@ -530,6 +585,11 @@ class TestToolInvocation:
             elif value == _LIST_MOVE_LIST:
                 # Written by the fixture's own preview.
                 resolved_args[key] = str(tmp_path / "list_move" / "list.csv")
+            elif value == _TRANSFER_PREVIEW_ID:
+                resolved_args[key] = transfer_preview_id
+            elif value == _TRANSFER_LIST:
+                # Written by the fixture's own preview.
+                resolved_args[key] = str(tmp_path / "transfer" / "list.csv")
             elif isinstance(value, list) and _TMP_FILE in value:
                 tmp_file.write_text("dummy")
                 resolved_args[key] = [
@@ -589,6 +649,13 @@ class TestToolInvocation:
             assert result.structured_content["content_is_untrusted"] is True
         elif tool_name == "commit_move_by_list":
             assert result.structured_content["moved"] == 2
+            assert result.structured_content["outcome"] == "complete"
+        elif tool_name == "preview_transfer_by_list":
+            assert result.structured_content["to_copy"] == 2
+            assert result.structured_content["preview_id"]
+            assert result.structured_content["content_is_untrusted"] is True
+        elif tool_name == "commit_transfer_by_list":
+            assert result.structured_content["transferred"] == 2
             assert result.structured_content["outcome"] == "complete"
         elif tool_name == "list_templates":
             assert result.structured_content["templates"] == [
