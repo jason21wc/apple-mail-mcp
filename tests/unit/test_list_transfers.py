@@ -62,6 +62,7 @@ class Server:
         self.no_received_date = False
         self.writes: list[tuple[Any, ...]] = []
         self.fail: dict[str, Exception] = {}
+        self.fail_once: dict[str, Exception] = {}
         self.mangle = False
         self.lose_append_reply = False
         self.keep_label = False
@@ -85,6 +86,8 @@ class Server:
         return name in self.boxes
 
     def select_folder(self, name: str, readonly: bool = False) -> dict[bytes, int]:
+        if "select" in self.fail_once:
+            raise self.fail_once.pop("select")
         if "select" in self.fail:
             raise self.fail["select"]
         self.selected, self.readonly = name, readonly
@@ -112,6 +115,8 @@ class Server:
         ]
 
     def fetch(self, uids: list[int], items: list[str]) -> dict[int, dict[bytes, Any]]:
+        if "fetch" in self.fail_once:
+            raise self.fail_once.pop("fetch")
         if "fetch" in self.fail:
             raise self.fail["fetch"]
         # Reading a body any other way would mark the message read.
@@ -139,6 +144,8 @@ class Server:
 
     def append(self, folder: str, raw: bytes, flags: Any = (), msg_time: Any = None) -> bytes:
         self.writes.append(("append", folder, tuple(flags), msg_time))
+        if "append" in self.fail_once:
+            raise self.fail_once.pop("append")
         if "append" in self.fail:
             raise self.fail["append"]
         uid = max(self.boxes[folder], default=100) + 1
@@ -272,6 +279,18 @@ class TestListFile:
         with pytest.raises(ValueError, match=words):
             self._read(world, lines)
 
+    def test_mailbox_names_keep_their_spaces(self, world: World) -> None:
+        # " Project Support" is a real mailbox; trimmed, it names none.
+        rows = self._read(
+            world, [f"Work, {LABEL},7,11,a@x, iCloud , Project Support/Tax "]
+        )
+        assert rows[0].mailbox == f" {LABEL}"
+        assert rows[0].destination == " Project Support/Tax "
+
+    def test_mailbox_name_of_spaces_only_is_refused(self, world: World) -> None:
+        with pytest.raises(ValueError, match="dest_mailbox is empty"):
+            self._read(world, [f"Work,{LABEL},7,11,a@x,iCloud,   "])
+
     def test_missing_column_is_named(self, world: World) -> None:
         world.path.write_text("uid,message_id,dest\n1,a@x,F\n", encoding="utf-8")
         with pytest.raises(ValueError, match="missing columns"):
@@ -370,6 +389,65 @@ class TestPreview:
         result = world.preview()
         assert result["left_out"]["id_not_searchable"] + result["left_out"]["stale"] == 1
         assert result["preview_id"] is None
+
+    def test_a_dead_connection_is_tried_once_more(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.add(12, "gone@x")
+        del world.gmail.boxes[LABEL][12]
+        world.icloud.fail_once["select"] = OSError("cannot read from timed out object")
+
+        result = world.preview()
+
+        assert result["to_copy"] == 1
+        # The first try's findings are not counted a second time.
+        assert result["left_out"]["stale"] == 1
+
+    def test_a_connection_that_stays_dead_is_an_error(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.gmail.fail["select"] = OSError("down")
+        with pytest.raises(OSError, match="down"):
+            world.preview()
+
+    def test_a_refusal_is_not_tried_again(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.gmail.validity[LABEL] = 8
+        with pytest.raises(qm.SelectionStaleError):
+            world.preview()
+        assert world.gmail.selects.count((LABEL, True)) == 1
+
+    def test_size_gap_is_given_for_each_copy_that_differs(self, world: World) -> None:
+        world.add(11, "a@x", body="hello")
+        world.add(12, "b@x", body="hello")
+        world.add(13, "c@x", body="hello")
+        world.icloud.boxes[FILED][5] = Message(_raw("a@x", body="hello and more"))
+        world.icloud.boxes[FILED][6] = Message(_raw("b@x", body="h"))
+        world.icloud.boxes[FILED][7] = Message(_raw("c@x", body="hello"))
+        size = len(_raw("a@x", body="hello"))
+
+        result = world.preview()
+
+        assert result["destination_size_differs"] == 2
+        assert result["destination_size_gaps"] == [
+            {
+                "source_mailbox": LABEL, "uid": 11, "dest_mailbox": FILED,
+                "source_size": size, "destination_sizes": [size + 9], "gap": 9,
+            },
+            {
+                "source_mailbox": LABEL, "uid": 12, "dest_mailbox": FILED,
+                "source_size": size, "destination_sizes": [size - 4], "gap": -4,
+            },
+        ]
+        assert result["destination_size_gap_summary"] == {
+            "destination_smaller": 1, "destination_larger": 1,
+            "smallest_gap": -4, "median_gap": 9, "largest_gap": 9,
+            "largest_gap_percent": round(900 / size, 1),
+        }
+
+    def test_no_size_gap_report_when_no_copy_differs(self, world: World) -> None:
+        world.add(11, "a@x")
+        result = world.preview()
+        assert "destination_size_gaps" not in result
+        assert "destination_size_gap_summary" not in result
 
     def test_out_of_time_reports_rows_not_reached(self, world: World) -> None:
         world.add(11, "a@x")
@@ -583,6 +661,32 @@ class TestCommit:
             world.commit(preview_id)
         del world.gmail.fail["fetch"]
         assert world.commit(preview_id)["transferred"] == 1
+
+    def test_a_dead_connection_before_any_row_is_tried_once_more(
+        self, world: World
+    ) -> None:
+        world.add(11, "a@x")
+        preview_id = world.preview()["preview_id"]
+        world.gmail.fail_once["fetch"] = OSError("cannot read from timed out object")
+
+        result = world.commit(preview_id)
+
+        assert result["transferred"] == 1 and "stopped_by_error" not in result
+        assert len(world.filed()) == 1
+
+    def test_an_error_once_a_row_is_started_is_not_tried_again(
+        self, world: World
+    ) -> None:
+        world.add(11, "a@x")
+        world.add(12, "b@x")
+        preview_id = world.preview()["preview_id"]
+        world.icloud.fail_once["append"] = OSError("connection reset")
+
+        result = world.commit(preview_id)
+
+        assert result["worked"] == 1 and result["unknown"] == 1
+        assert "connection reset" in result["stopped_by_error"]
+        assert len(world.icloud.writes) == 1 and world.filed() == []
 
     def test_inbox_row_is_archived_not_deleted(self, world: World) -> None:
         message = Message(_raw("a@x"), gm=9011)

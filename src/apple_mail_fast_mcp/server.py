@@ -3366,7 +3366,11 @@ async def preview_transfer_by_list(
         Message-ID: commit compares the two byte for byte and, only if they
         match, removes the label; it never copies a second one);
         ``destination_size_differs`` (how many of those report another size
-        than the original: expect ``copy_differs`` for them at commit);
+        than the original: expect ``copy_differs`` for them at commit; when
+        any do, ``destination_size_gaps`` lists per row ``source_size``,
+        ``destination_sizes`` and ``gap`` in bytes, destination minus source,
+        and ``destination_size_gap_summary`` gives the spread: a few bytes
+        points at headers, kilobytes smaller at lost content);
         ``to_work`` (what a commit would handle); ``destinations`` (count per
         destination mailbox); ``left_out`` (counts by reason) and
         ``left_out_uids`` (mailbox and uid of up to 200 rows per reason).
@@ -3483,7 +3487,8 @@ async def commit_transfer_by_list(
         with ``source_mailbox``, ``uid``, ``dest_mailbox``, ``state`` and
         ``detail``. ``stopped_by_error`` is present when an error ended the
         call after some messages were handled: the counts are still true;
-        call again.
+        call again. An answer with ``success`` false means no message was
+        copied and no label was removed by that call (``nothing_changed``).
     """
     operation = "commit_transfer_by_list"
     try:
@@ -3534,7 +3539,14 @@ async def commit_transfer_by_list(
             has_content=bool(result.get("needs_attention")),
         )
     except Exception as e:
-        return _query_move_error(operation, e)
+        # A commit that has started a row always answers with a report (see
+        # list_transfers.commit), so an error here means no row was started.
+        return {
+            **_query_move_error(operation, e),
+            "nothing_changed": (
+                "No message was copied and no label was removed by this call."
+            ),
+        }
 
 
 @_tool(

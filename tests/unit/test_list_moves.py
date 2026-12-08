@@ -270,6 +270,15 @@ class TestListFile:
         ]
         assert rows[0].message_id == "m1@x"
 
+    def test_mailbox_name_keeps_its_spaces(self, tmp_path: Path) -> None:
+        # " Project Support" is a real mailbox; trimmed, it names none.
+        rows = self.read(tmp_path, [row(1, 2, mailbox=" Project Support/Tax ")])
+        assert rows[0].mailbox == " Project Support/Tax "
+
+    def test_mailbox_name_of_spaces_only_is_refused(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="mailbox is empty"):
+            self.read(tmp_path, [row(1, 2, mailbox="   ")])
+
     def test_missing_column(self, tmp_path: Path) -> None:
         path = tmp_path / "list.csv"
         path.write_text("account,mailbox,uid\niCloud,News,1\n", encoding="utf-8")

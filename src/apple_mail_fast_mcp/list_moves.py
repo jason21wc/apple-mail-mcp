@@ -111,7 +111,7 @@ def _read_row(
         raise ValueError(f"line {line}: account is not the account this call names")
     row = Row(
         line=line,
-        mailbox=_name(cells.get("mailbox"), line, "mailbox"),
+        mailbox=_name(cells.get("mailbox"), line, "mailbox", as_written=True),
         uidvalidity=_whole(cells.get("uidvalidity"), line, "uidvalidity"),
         uid=_whole(cells.get("uid"), line, "uid"),
         message_id=_bare_id(
