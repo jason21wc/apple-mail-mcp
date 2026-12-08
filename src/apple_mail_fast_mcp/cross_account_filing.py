@@ -30,6 +30,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .exceptions import (
+    MailAccountNotFoundError,
     MailAnchorLookupIncompleteError,
     MailError,
     MailImapRequiredError,
@@ -103,6 +104,13 @@ _CHECK_FAILED: tuple[type[Exception], ...] = (
     MailImapRequiredError,
 )
 _LOOKUP_FAILED: tuple[type[Exception], ...] = (MailError, *_CHECK_FAILED)
+
+# Raised while the script is still finding its account and mailboxes, which
+# comes before the copy.
+_REFUSED_BEFORE_COPY: tuple[type[Exception], ...] = (
+    MailAccountNotFoundError,
+    MailMailboxNotFoundError,
+)
 
 Connect = Callable[[Any, str], Any]
 
@@ -375,7 +383,10 @@ def _not_arrived(script_error: str) -> tuple[str, str]:
         return FAILED, (
             f"Mail did not complete the copy ({script_error}) and the "
             "destination's server does not show it as of now. The "
-            "original was not touched."
+            "original was not touched. In case a copy is still on its way, "
+            f"it is not copied again for {int(COPY_HOLD_SECONDS // 60)} "
+            "minutes; calling again before then only checks whether it "
+            "arrived."
         )
     return NOT_VISIBLE, (
         "Mail accepted the copy, but the destination's server does not "
@@ -415,13 +426,20 @@ def _copy_and_confirm(
                 source_mailbox=source_mailbox, account=account,
                 destination_mailbox=destination_mailbox,
             )
+        except _REFUSED_BEFORE_COPY as exc:
+            # Mail never reached the copy, so there is nothing to wait for.
+            return FAILED, (
+                f"Mail could not start the copy ({exc}). Nothing was copied "
+                "and the original was not touched."
+            )
         except MailError as exc:
             # The copy may or may not have gone through. The server decides.
             answer, script_error = "", str(exc)
         if answer == _NOT_THERE:
             return NOT_FOUND, ""
-        if not script_error or _timed_out(script_error):
-            requests.note(key)
+        # Remembered whatever Mail answered: an error does not prove that no
+        # copy is on its way, and asking again would leave two.
+        requests.note(key)
 
     try:
         arrived = _await_arrival(destination, destination_mailbox, rfc_id, wait)

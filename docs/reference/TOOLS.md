@@ -494,6 +494,15 @@ Patch one or more messages: change read state, flag color, and/or move to anothe
 
 **A move must name its source.** A call with `destination_mailbox` and no `source_mailbox` returns `validation_error` and does nothing. It used to search every mailbox of every account for each ID; on a large account that ran past the 60-second script limit, froze Mail, and a move cut off partway left messages copied but not removed, or removed before the copy had landed.
 
+**A move does not leave a second copy.** A move whose source and destination are the same mailbox returns `validation_error`. On a server without `MOVE` (iCloud is one), a move is a copy followed by a remove, and it can be cut off between the two. So:
+
+- A message the destination already holds (same Message-ID, not marked deleted) is not copied again and its original is left where it is. Nothing is removed on the strength of that match.
+- If the connection breaks while the copy is being made, or a step after the copy fails, the move stops. It is not tried again through Mail, which would move the originals as well.
+
+- After a move was cut off, a later move of the same message to the same mailbox that the server cannot answer (it is unreachable, or the call also changes read or flag state) is refused. Mail cannot see the copy already made. This memory lasts until the move goes through or the server process restarts, and it covers Message-IDs only, not Mail's numeric ids.
+
+All these cases return `error_type: "move_incomplete"` with `updated` (how many did move), `requested`, and `left_in_source` (the Message-IDs left in place because the destination already holds them). The message says where the messages are. Nothing is deleted.
+
 **Filing into another account.** To file a message from one account into a mailbox of another (for example from a work inbox into an iCloud folder), pass `source_account` + `source_mailbox` for where it is and `account` + `destination_mailbox` for where it goes. Mail's own cross-account move is a copy followed by a remove on Mail's schedule, and its result cannot be trusted, so this path never asks Mail to move. For each message, on its own:
 
 1. The destination's server is checked. A message already there is not copied again.

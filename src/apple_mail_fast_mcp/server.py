@@ -48,6 +48,7 @@ from .exceptions import (
     MailMailboxNotFoundError,
     MailMessageNotFoundError,
     MailMessageReadIncompleteError,
+    MailMoveIncompleteError,
     MailRuleNotFoundError,
     MailSafetyError,
     MailTemplateError,
@@ -2078,11 +2079,25 @@ async def update_message(
         }
     except Exception as e:
         logger.error(f"Error updating messages: {e}")
+        return _update_message_failure(e, len(message_ids))
+
+
+def _update_message_failure(error: Exception, requested: int) -> dict[str, Any]:
+    """The answer for an ``update_message`` error no earlier handler took.
+
+    Fork-local. A move that stopped part-way says exactly where the messages
+    are, so the caller does not read "unknown" as a reason to try again.
+    """
+    if isinstance(error, MailMoveIncompleteError):
         return {
             "success": False,
-            "error": str(e),
-            "error_type": "unknown",
+            "error": str(error),
+            "error_type": "move_incomplete",
+            "updated": error.moved,
+            "requested": requested,
+            "left_in_source": error.left_in_source,
         }
+    return {"success": False, "error": str(error), "error_type": "unknown"}
 
 
 # ---------------------------------------------------------------------------
@@ -3156,6 +3171,8 @@ async def preview_move_by_list(
             list_file=list_path,
             destination_mailbox=destination_mailbox,
             journal_path=_query_move_journal_path(),
+            # A list may name the account where the call gives its UUID.
+            same_account=mail._same_account,
         )
         operation_logger.log_operation(
             operation,

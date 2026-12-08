@@ -37,7 +37,7 @@ from email.header import decode_header, make_header
 from typing import Any, cast
 
 from imapclient import DRAFT, IMAPClient
-from imapclient.exceptions import IMAPClientError, LoginError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 from imapclient.response_types import Envelope
 
 from .draft_builder import ForwardedAttachment, extract_attachment_payloads
@@ -47,6 +47,7 @@ from .exceptions import (
     MailImapTrashNotFoundError,
     MailMessageNotFoundError,
     MailMessageReadIncompleteError,
+    MailMoveIncompleteError,
 )
 from .utils import parse_rfc822_ids
 
@@ -117,10 +118,14 @@ class _PooledClient:
 # IMAPClientError are direct protocol failures; OSError catches mid-
 # session network drops (broken pipe, conn reset). MailMessageNotFoundError
 # is NOT here — it's a clean "no match" answer, not a connection failure.
+# MailMoveIncompleteError IS here (fork-local): it usually wraps a broken
+# connection, and a retry on that dead connection would fail in a way that
+# sends the move through Mail, which is what the error exists to prevent.
 _POOL_INVALIDATE_EXCS: tuple[type[BaseException], ...] = (
     LoginError,
     IMAPClientError,
     OSError,
+    MailMoveIncompleteError,
 )
 
 
@@ -1732,8 +1737,6 @@ class ImapConnector:
         _reject_control_chars(destination_mailbox, "destination_mailbox")
 
         with self._session() as client:
-            client.select_folder(source_mailbox, readonly=False)
-
             has_move = self._has_capability(client, b"MOVE")
             has_uidplus = self._has_capability(client, b"UIDPLUS")
             if not has_move and not has_uidplus:
@@ -1743,17 +1746,111 @@ class ImapConnector:
                     f"safe scoped move"
                 )
 
-            uids = self._resolve_uids_batch(client, message_ids)
-            if not uids:
-                return 0
+            # Fork-local: a copy-then-remove move that was cut off after its
+            # copy leaves the message in both folders. Copying it again
+            # would leave two in the destination, so a message the
+            # destination already holds is left where it is and reported.
+            # Nothing is removed on the strength of that match.
+            already: list[str] = []
+            if not has_move:
+                already = self._already_in(client, destination_mailbox, message_ids)
+                held = {mid.casefold() for mid in already}
+                message_ids = [
+                    mid for mid in message_ids
+                    if _strip_brackets(mid).casefold() not in held
+                ]
 
-            if has_move:
-                client.move(uids, destination_mailbox)
-            else:
-                client.copy(uids, destination_mailbox)
-                client.add_flags(uids, [b"\\Deleted"], silent=True)
-                client.uid_expunge(uids)
-            return len(uids)
+            moved = 0
+            if message_ids:
+                client.select_folder(source_mailbox, readonly=False)
+                uids = self._resolve_uids_batch(client, message_ids)
+                if uids and has_move:
+                    client.move(uids, destination_mailbox)
+                elif uids:
+                    self._copy_then_remove(client, uids, destination_mailbox)
+                moved = len(uids)
+            if already:
+                raise MailMoveIncompleteError(
+                    f"{len(already)} message(s) were left in {source_mailbox!r}: "
+                    f"{destination_mailbox!r} already holds a message with the "
+                    "same Message-ID, most likely the copy from an earlier move "
+                    "that was cut off. Copying again would leave two there. "
+                    f"{moved} other message(s) moved. Nothing was deleted; "
+                    "compare the two and remove the one you do not want.",
+                    moved=moved,
+                    left_in_source=already,
+                )
+            return moved
+
+    def _already_in(
+        self, client: IMAPClient, mailbox: str, message_ids: list[str]
+    ) -> list[str]:
+        """Which of ``message_ids`` (returned bare, in the order given) are
+        on a message in ``mailbox`` that is not marked deleted."""
+        client.select_folder(mailbox, readonly=True)
+        present: set[str] = set()
+        for i in range(0, len(message_ids), _MSGID_SEARCH_CHUNK):
+            chunk = message_ids[i:i + _MSGID_SEARCH_CHUNK]
+            hits = client.search(["UNDELETED", _or_message_id_criteria(chunk)])
+            if not hits:
+                continue
+            for data in client.fetch(hits, ["ENVELOPE"]).values():
+                envelope = data.get(b"ENVELOPE") if isinstance(data, dict) else None
+                raw = getattr(envelope, "message_id", None)
+                if isinstance(raw, bytes):
+                    # The server's header search ignores case; so does this.
+                    present.add(
+                        _strip_brackets(raw.decode("utf-8", "replace")).casefold()
+                    )
+        ordered: list[str] = []
+        for mid in message_ids:
+            bare = _strip_brackets(mid)
+            if bare.casefold() in present and bare not in ordered:
+                ordered.append(bare)
+        return ordered
+
+    @staticmethod
+    def _copy_then_remove(
+        client: IMAPClient, uids: list[int], destination_mailbox: str
+    ) -> None:
+        """Copy ``uids`` out of the selected mailbox, then remove them.
+
+        A copy the server refuses copied nothing, and is raised as it came.
+        Anything else that goes wrong from the copy onwards is raised as
+        ``MailMoveIncompleteError``: the copies may be in the destination,
+        so the caller must not move the same messages again another way.
+        """
+        try:
+            client.copy(uids, destination_mailbox)
+        except IMAPClientAbortError as exc:
+            raise MailMoveIncompleteError(
+                f"The connection broke while {len(uids)} message(s) were "
+                f"being copied to {destination_mailbox!r} ({exc}). The copies "
+                "may or may not be there; the originals are still in the "
+                "source. Nothing was deleted. Trying again will not copy a "
+                "message the destination already holds."
+            ) from exc
+        except IMAPClientError:
+            raise
+        except OSError as exc:
+            raise MailMoveIncompleteError(
+                f"The server stopped answering while {len(uids)} message(s) "
+                f"were being copied to {destination_mailbox!r} ({exc}). The "
+                "copies may or may not be there; the originals are still in "
+                "the source. Nothing was deleted. Trying again will not copy "
+                "a message the destination already holds."
+            ) from exc
+        try:
+            client.add_flags(uids, [b"\\Deleted"], silent=True)
+            client.uid_expunge(uids)
+        except Exception as exc:
+            raise MailMoveIncompleteError(
+                f"{len(uids)} message(s) were copied to "
+                f"{destination_mailbox!r}, but the originals could not be "
+                f"removed from the source ({type(exc).__name__}: {exc}). They "
+                "are now in both folders, and the originals may be marked "
+                "deleted. Trying again will not copy them a second time."
+            ) from exc
 
     # Conventional Trash folder names to fall back on when the IMAP
     # server doesn't advertise \\Trash via SPECIAL-USE (RFC 6154).

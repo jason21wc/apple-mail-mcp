@@ -1739,6 +1739,28 @@ class TestUpdateMessage:
         assert result["error_type"] == "validation_error"
         mock_mail.update_message.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_incomplete_move_says_where_the_messages_are(
+        self, mock_mail: MagicMock, mock_logger: MagicMock
+    ) -> None:
+        """Fork-local: not "unknown", which invites a blind retry."""
+        from apple_mail_fast_mcp.exceptions import MailMoveIncompleteError
+
+        mock_mail.update_message.side_effect = MailMoveIncompleteError(
+            "1 message(s) were left", moved=1, left_in_source=["a@x"]
+        )
+
+        result = await update_message(
+            ["a@x", "b@x"], destination_mailbox="Filed", account="iCloud",
+            source_mailbox="INBOX",
+        )
+
+        assert result["success"] is False
+        assert result["error_type"] == "move_incomplete"
+        assert result["updated"] == 1
+        assert result["requested"] == 2
+        assert result["left_in_source"] == ["a@x"]
+
     # ---- Individual fields ----------------------------------------------
 
     @pytest.mark.asyncio

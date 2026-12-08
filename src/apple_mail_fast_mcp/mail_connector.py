@@ -49,6 +49,7 @@ from .exceptions import (
     MailMailboxNotEmptyError,
     MailMailboxNotFoundError,
     MailMessageNotFoundError,
+    MailMoveIncompleteError,
     MailRuleNotFoundError,
     MailSafetyError,
     MailUnsupportedGmailSystemLabelError,
@@ -1076,6 +1077,48 @@ class AppleMailConnector:
         # (the orchestrator goes straight to the AppleScript path without
         # paying the connect/login round trip).
         self._imap_failure_until: dict[str, float] = {}
+        # Fork-local: messages whose copy-then-remove move was cut off, as
+        # (account, destination, Message-ID). Until a later move of them
+        # goes through on the server, they are never moved through Mail,
+        # which cannot see the copy already made. In memory only.
+        self._cut_off_moves: set[tuple[str, str, str]] = set()
+
+    @staticmethod
+    def _cut_off_keys(
+        account: str, destination_mailbox: str, message_ids: list[str]
+    ) -> set[tuple[str, str, str]]:
+        return {
+            (
+                account.strip().casefold(),
+                destination_mailbox.strip(),
+                mid.strip().strip("<>").strip().casefold(),
+            )
+            for mid in message_ids
+            if "@" in mid
+        }
+
+    def _refuse_cut_off_move(
+        self,
+        account: str | None,
+        destination_mailbox: str | None,
+        message_ids: list[str],
+    ) -> None:
+        """Refuse to move through Mail a message whose earlier move was cut
+        off after its copy may have been made (fork-local). A call that is
+        not a move passes."""
+        if account is None or destination_mailbox is None:
+            return
+        held = self._cut_off_keys(account, destination_mailbox, message_ids)
+        held &= self._cut_off_moves
+        if held:
+            raise MailMoveIncompleteError(
+                f"An earlier move of {len(held)} of these message(s) to "
+                f"{destination_mailbox!r} was cut off after the copy may have "
+                "been made, and the server cannot be asked right now whether "
+                "the copy is there. They were not moved through Mail, which "
+                "would leave two copies. Nothing was changed; try again later.",
+                left_in_source=sorted(key[2] for key in held),
+            )
 
     def _imap_breaker_open(self, account: str) -> bool:
         """True if a recent IMAP failure on this account is still cooling
@@ -3222,7 +3265,17 @@ class AppleMailConnector:
                 destination_mailbox=destination_mailbox,
             )
             self._imap_clear_breaker(account)
+            self._cut_off_moves -= self._cut_off_keys(
+                account, destination_mailbox, message_ids
+            )
             return result
+        except MailMoveIncompleteError:
+            # Remembered, so that a later call the server cannot answer is
+            # not sent through Mail (see _refuse_cut_off_move).
+            self._cut_off_moves |= self._cut_off_keys(
+                account, destination_mailbox, message_ids
+            )
+            raise
         except _IMAP_FALLBACK_EXCS as exc:
             self._log_imap_fallback(account, exc)
             return None
@@ -4114,6 +4167,7 @@ class AppleMailConnector:
         if not message_ids:
             return 0
         self._require_move_source(destination_mailbox, source_mailbox)
+        self._refuse_cut_off_move(account, destination_mailbox, message_ids)
 
         # gmail_mode is deprecated and ignored (#364): the old copy+delete
         # path routed Gmail moves through Trash and lost the message. Every
@@ -4148,6 +4202,13 @@ class AppleMailConnector:
                 "every mailbox of every account froze Mail and could leave a "
                 "message half-moved."
             )
+        if destination_mailbox is not None and source_mailbox is not None:
+            here, there = source_mailbox.strip(), destination_mailbox.strip()
+            if here == there or here.casefold() == there.casefold() == "inbox":
+                raise ValueError(
+                    "source_mailbox and destination_mailbox are the same "
+                    "mailbox; there is nothing to move."
+                )
 
     @staticmethod
     def _parse_move_counts(result: str) -> tuple[int, int]:
@@ -4395,6 +4456,7 @@ class AppleMailConnector:
         )
         if imap_count is not None:
             return imap_count
+        self._refuse_cut_off_move(account, destination_mailbox, message_ids)
 
         # Pure move (no read/flag) on the AppleScript fallback: route through
         # the verified mover so a Gmail silent-no-op fails loud instead of
