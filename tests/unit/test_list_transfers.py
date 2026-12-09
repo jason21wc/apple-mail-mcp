@@ -66,6 +66,7 @@ class Server:
         self.mangle = False
         self.lose_append_reply = False
         self.keep_label = False
+        self.append_adds_line_break = False
 
     # -- the connector side
     def _has_capability(self, _client: Any, name: bytes) -> bool:
@@ -149,7 +150,8 @@ class Server:
         if "append" in self.fail:
             raise self.fail["append"]
         uid = max(self.boxes[folder], default=100) + 1
-        self.boxes[folder][uid] = Message(raw, set(flags))
+        stored = raw + (b"\r\n" if self.append_adds_line_break else b"")
+        self.boxes[folder][uid] = Message(stored, set(flags))
         if self.lose_append_reply:
             return b"Append completed."
         named = uid + 500 if self.wrong_append_uid else uid
@@ -441,7 +443,32 @@ class TestPreview:
             "destination_smaller": 1, "destination_larger": 1,
             "smallest_gap": -4, "median_gap": 9, "largest_gap": 9,
             "largest_gap_percent": round(900 / size, 1),
+            "one_line_break_larger": 0,
         }
+
+    def test_size_gap_summary_counts_copies_one_line_break_larger(
+        self, world: World
+    ) -> None:
+        original = world.add(11, "a@x")
+        world.add(12, "b@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw + b"\r\n")
+        world.icloud.boxes[FILED][6] = Message(_raw("b@x", body="h"))
+
+        summary = world.preview()["destination_size_gap_summary"]
+
+        assert summary["one_line_break_larger"] == 1
+
+    def test_line_break_copy_is_counted_beside_a_closer_sized_one(
+        self, world: World
+    ) -> None:
+        world.add(11, "a@x", body="hello")
+        world.icloud.boxes[FILED][5] = Message(_raw("a@x", body="hello") + b"\r\n")
+        world.icloud.boxes[FILED][6] = Message(_raw("a@x", body="hell"))
+
+        result = world.preview()
+
+        assert result["destination_size_gaps"][0]["gap"] == -1
+        assert result["destination_size_gap_summary"]["one_line_break_larger"] == 1
 
     def test_no_size_gap_report_when_no_copy_differs(self, world: World) -> None:
         world.add(11, "a@x")
@@ -549,6 +576,132 @@ class TestCommit:
         assert result["already_in_destination"] == 1
         assert world.icloud.writes == []
         assert 11 not in world.gmail.boxes[LABEL]
+
+    def test_copy_with_one_more_line_break_at_the_end_is_accepted(
+        self, world: World
+    ) -> None:
+        original = world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw + b"\r\n")
+
+        result = world.run()
+
+        assert result["already_in_destination"] == 1
+        assert result["accepted_with_trailing_line_break"] == 1
+        assert world.icloud.writes == []
+        assert 11 not in world.gmail.boxes[LABEL]
+
+    @pytest.mark.parametrize("tail", [b"\n", b"\r\n\r\n", b"\r\nX", b"  "])
+    def test_any_other_ending_keeps_the_label(self, world: World, tail: bytes) -> None:
+        original = world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw + tail)
+
+        result = world.run()
+
+        assert result["copy_differs"] == 1
+        assert world.icloud.writes == [] and world.gmail.writes == []
+
+    def test_line_break_at_the_end_does_not_excuse_other_content(
+        self, world: World
+    ) -> None:
+        world.add(11, "a@x", body="hello")
+        world.icloud.boxes[FILED][5] = Message(_raw("a@x", body="jello") + b"\r\n")
+
+        result = world.run()
+
+        assert result["copy_differs"] == 1
+        assert world.gmail.writes == []
+
+    def test_exact_copy_is_not_counted_as_having_a_line_break(self, world: World) -> None:
+        original = world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw)
+        assert "accepted_with_trailing_line_break" not in world.run()
+
+    def test_server_that_stores_one_more_line_break_still_files(
+        self, world: World
+    ) -> None:
+        world.add(11, "a@x")
+        world.icloud.append_adds_line_break = True
+
+        result = world.run()
+
+        assert result["transferred"] == 1
+        assert result["accepted_with_trailing_line_break"] == 1
+        assert 11 not in world.gmail.boxes[LABEL]
+        # A second run finds that copy and does not append another.
+        world.gmail.boxes[LABEL][11] = world.gmail.boxes[ALL_MAIL][50011]
+        again = world.run()
+        assert again["already_in_destination"] == 1
+        assert len(world.filed()) == 1
+
+    def test_receipt_says_when_the_copy_has_one_more_line_break(
+        self, world: World
+    ) -> None:
+        original = world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw + b"\r\n")
+        world.run()
+        assert '"trailing_line_break": true' in world.receipts.read_text()
+
+    def test_copy_missing_its_last_line_break_keeps_the_label(self, world: World) -> None:
+        original = world.add(11, "a@x")
+        assert original.raw.endswith(b"\r\n")
+        world.icloud.boxes[FILED][5] = Message(original.raw[:-2])
+
+        result = world.run()
+
+        assert result["copy_differs"] == 1
+        assert world.gmail.writes == []
+
+    def test_line_break_anywhere_but_the_end_keeps_the_label(
+        self, world: World
+    ) -> None:
+        original = world.add(11, "a@x")
+        cut = original.raw.index(b"hello")
+        world.icloud.boxes[FILED][5] = Message(
+            original.raw[:cut] + b"\r\n" + original.raw[cut:]
+        )
+
+        result = world.run()
+
+        assert result["copy_differs"] == 1
+        assert world.gmail.writes == []
+
+    def test_exact_copy_is_preferred_over_one_with_a_line_break(
+        self, world: World
+    ) -> None:
+        original = world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw + b"\r\n")
+        world.icloud.boxes[FILED][6] = Message(original.raw)
+
+        result = world.run()
+
+        assert result["already_in_destination"] == 1
+        assert "accepted_with_trailing_line_break" not in result
+        assert '"dest_uid": 6' in world.receipts.read_text()
+
+    @pytest.mark.parametrize("flag", ["lose_append_reply", "wrong_append_uid"])
+    def test_stored_line_break_is_found_when_the_reply_does_not_name_the_copy(
+        self, world: World, flag: str
+    ) -> None:
+        world.add(11, "a@x")
+        world.icloud.append_adds_line_break = True
+        setattr(world.icloud, flag, True)
+
+        result = world.run()
+
+        assert result["transferred"] == 1
+        assert len(world.filed()) == 1
+
+    def test_line_break_copy_is_still_counted_when_the_label_stays(
+        self, world: World
+    ) -> None:
+        original = world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(original.raw + b"\r\n")
+        world.gmail.fail["remove_label"] = OSError("no")
+
+        result = world.run()
+
+        assert result["copied_label_not_removed"] == 1
+        assert result["accepted_with_trailing_line_break"] == 1
 
     def test_same_size_but_other_content_keeps_the_label(self, world: World) -> None:
         world.add(11, "a@x", body="hello")

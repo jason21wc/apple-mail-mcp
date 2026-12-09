@@ -3363,10 +3363,12 @@ async def preview_transfer_by_list(
     Returns:
         ``rows``; ``to_copy`` (in the source, not yet in the destination);
         ``already_in_destination`` (the destination already holds the same
-        Message-ID: commit compares the two byte for byte and, only if they
+        Message-ID: commit compares the two byte for byte, allowing only one
+        more line break at the very end of the copy, and, only if they
         match, removes the label; it never copies a second one);
         ``destination_size_differs`` (how many of those report another size
-        than the original: expect ``copy_differs`` for them at commit; when
+        than the original: expect ``copy_differs`` for them at commit,
+        except a copy exactly one line break, 2 bytes, larger; when
         any do, ``destination_size_gaps`` lists per row ``source_size``,
         ``destination_sizes`` and ``gap`` in bytes, destination minus source,
         and ``destination_size_gap_summary`` gives the spread: a few bytes
@@ -3446,7 +3448,8 @@ async def commit_transfer_by_list(
     appended to its destination mailbox with its received date, flag and
     read state, unless that mailbox already holds it. The copy is then read
     back from the destination server and must equal the original byte for
-    byte. Only after that is the source label removed. Nothing is deleted
+    byte (one more line break at the very end of the copy is the only
+    difference accepted). Only after that is the source label removed. Nothing is deleted
     anywhere: no delete flag, no expunge, no Trash; the original stays in
     the Gmail account's All Mail with its other labels.
 
@@ -3469,6 +3472,9 @@ async def commit_transfer_by_list(
         ``remaining``; ``total``; and one count per state:
 
         - ``transferred``: copied, confirmed identical, label removed.
+          (``accepted_with_trailing_line_break`` counts messages whose
+          copy is the original plus exactly one more line break at the
+          end; they are treated as identical.)
         - ``already_in_destination``: an identical copy was already there;
           label removed, nothing copied.
         - ``copied_label_not_removed``: the copy is confirmed but the label

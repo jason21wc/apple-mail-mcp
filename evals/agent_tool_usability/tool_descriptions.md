@@ -114,7 +114,8 @@ For each message: it is checked again in the source, fetched, and
 appended to its destination mailbox with its received date, flag and
 read state, unless that mailbox already holds it. The copy is then read
 back from the destination server and must equal the original byte for
-byte. Only after that is the source label removed. Nothing is deleted
+byte (one more line break at the very end of the copy is the only
+difference accepted). Only after that is the source label removed. Nothing is deleted
 anywhere: no delete flag, no expunge, no Trash; the original stays in
 the Gmail account's All Mail with its other labels.
 

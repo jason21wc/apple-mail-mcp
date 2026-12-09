@@ -9,7 +9,8 @@ it goes to. Nothing in the file is taken on trust. For each row, on its own:
 2. Unless the destination mailbox already holds it, it is appended there,
    with its received date and its read and flagged state.
 3. The copy is read back from the destination's server and must be the same
-   bytes that were sent. Only that counts as a copy.
+   bytes that were sent, or those bytes followed by exactly one more line
+   break (see ``_LINE_BREAK``). Only that counts as a copy.
 4. Only then is the source label taken off the original. On Gmail that
    leaves the message in All Mail with its other labels.
 
@@ -108,6 +109,11 @@ _DRAFT_NAMES = frozenset({"drafts", "draft"})
 _SOURCE_ITEMS = ["ENVELOPE", "RFC822.SIZE", "FLAGS", "X-GM-MSGID"]
 _APPENDUID_RE = re.compile(rb"APPENDUID (\d+) (\d+)")
 _BODY = b"BODY[]"
+_LINE_BREAK = b"\r\n"
+"""A stored copy may end with one more line break than the message that was
+sent or copied: some servers and mail programs add it. Such a copy holds
+every byte of the original, in order, and is accepted as the same message.
+Nothing else is: not a bare ``\\n``, not two line breaks, not spaces."""
 _BROKEN_CONNECTION = (OSError, IMAPClientAbortError)
 """Errors that mean a connection died, not that a server refused something.
 Leaving a session by way of one makes the pool drop that connection, so a
@@ -612,10 +618,13 @@ def _size_gaps(items: list[Item]) -> dict[str, Any]:
     listed: list[dict[str, Any]] = []
     gaps: list[int] = []
     largest_percent = 0.0
+    one_more_line_break = 0
     for item in items:
         if not item.size_differs:
             continue
         known = [size for size in item.held_sizes if size >= 0]
+        if item.size + len(_LINE_BREAK) in known:
+            one_more_line_break += 1
         gap = min((size - item.size for size in known), key=abs, default=None)
         if len(listed) < UID_LIST_LIMIT:
             listed.append({
@@ -638,6 +647,8 @@ def _size_gaps(items: list[Item]) -> dict[str, Any]:
             "median_gap": int(statistics.median_high(gaps)),
             "largest_gap": max(gaps),
             "largest_gap_percent": round(largest_percent, 1),
+            # Accepted at commit when every other byte matches.
+            "one_line_break_larger": one_more_line_break,
         }
     return report
 
@@ -702,28 +713,44 @@ def _appended_uid(reply: Any) -> int | None:
     return int(found.group(2)) if found else None
 
 
-def _same_bytes(dst: Any, uids: list[int], raw: bytes) -> int | None:
-    """The first of ``uids`` (in the selected mailbox) whose bytes are ``raw``."""
+def _same_bytes(dst: Any, uids: list[int], raw: bytes) -> tuple[int, bool] | None:
+    """The first of ``uids`` (in the selected mailbox) that holds ``raw``.
+
+    Returns its uid and whether it is ``raw`` plus one trailing line break
+    (see ``_LINE_BREAK``). An exact copy is preferred over one with the
+    extra line break.
+    """
     if not uids:
         return None
+    longer = raw + _LINE_BREAK
+    wanted = {len(raw): raw, len(longer): longer}
     sizes = dst.fetch(uids, ["RFC822.SIZE"])
+    with_line_break: int | None = None
     for uid in uids:
-        if (sizes.get(uid) or {}).get(b"RFC822.SIZE") not in (len(raw), None):
+        if (sizes.get(uid) or {}).get(b"RFC822.SIZE") not in (*wanted, None):
             continue
         body = (dst.fetch([uid], ["BODY.PEEK[]"]).get(uid) or {}).get(_BODY)
-        if isinstance(body, bytes) and len(body) == len(raw) and (
-            hashlib.sha256(body).digest() == hashlib.sha256(raw).digest()
+        if not isinstance(body, bytes):
+            continue
+        expected = wanted.get(len(body))
+        if expected is None or (
+            hashlib.sha256(body).digest() != hashlib.sha256(expected).digest()
         ):
-            return uid
-    return None
+            continue
+        if expected is raw:
+            return uid, False
+        if with_line_break is None:
+            with_line_break = uid
+    return None if with_line_break is None else (with_line_break, True)
 
 
 def _copy(
     dst: Any, item: Item, raw: bytes, flags: list[bytes], received: Any
-) -> tuple[str | None, str, int | None, bool, Exception | None]:
+) -> tuple[str | None, str, tuple[int, bool] | None, bool, Exception | None]:
     """Make sure the destination holds ``raw``. Returns (problem state or
-    None, wording, the copy's uid, whether this call appended it, the error
-    that ended the attempt). Appends at most once."""
+    None, wording, the copy's uid and whether it has one more trailing line
+    break, whether this call appended it, the error that ended the attempt).
+    Appends at most once."""
     mailbox = item.row.destination
     criteria = [
         "UNDELETED", "HEADER", "Message-ID", _bracket_message_id(item.row.message_id),
@@ -758,7 +785,7 @@ def _copy(
             "A copy was appended, but what the destination's server gives "
             "back is not identical to what was sent. The original was not "
             "touched. Check the copy by hand."
-        ), named, True, None
+        ), (named, False) if named is not None else None, True, None
     return None, "", same, True, None
 
 
@@ -820,9 +847,11 @@ def _transfer(
     if "\\flagged" in _flags(data):
         flags.append(b"\\Flagged")
 
-    problem, detail, copy_uid, appended, cause = _copy(dst, item, raw, flags, received)
-    if copy_uid is not None:
-        out["dest_uid"] = copy_uid
+    problem, detail, copy, appended, cause = _copy(dst, item, raw, flags, received)
+    if copy is not None:
+        out["dest_uid"] = copy[0]
+        if copy[1]:
+            out["trailing_line_break"] = True
     if problem is not None:
         if cause is not None:
             out["_cause"] = cause
@@ -1004,6 +1033,8 @@ def _receipt(
         "bytes": outcome.get("bytes"),
         "state": outcome["state"],
     }
+    if outcome.get("trailing_line_break"):
+        record["trailing_line_break"] = True
     # The mail has already changed; a receipt that cannot be written must
     # not turn that into an error.
     with contextlib.suppress(OSError):
@@ -1028,6 +1059,13 @@ def _report(
     attention = [o for o in outcomes if o["state"] not in (TRANSFERRED, ALREADY)]
     if attention:
         result["needs_attention"] = attention[:UID_LIST_LIMIT]
+    extra = sum(
+        1 for o in outcomes
+        if o.get("trailing_line_break")
+        and o["state"] in (TRANSFERRED, ALREADY, LABEL_NOT_REMOVED)
+    )
+    if extra:
+        result["accepted_with_trailing_line_break"] = extra
     if error is not None:
         result["stopped_by_error"] = f"{type(error).__name__}: {error}"
     return result
