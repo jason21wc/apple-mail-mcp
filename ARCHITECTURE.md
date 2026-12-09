@@ -230,7 +230,8 @@ inside Mail first, and that lookup fails for a label this size.
   appended to the destination. Mail is not involved, so the answer comes
   from the destination server itself, not from Mail's schedule.
 - **Proven before the label comes off.** The copy is read back and compared
-  byte for byte. Only then is the one label removed, through All Mail by
+  byte for byte (one more CRLF at the very end of the copy is the only
+  difference accepted). Only then is the one label removed, through All Mail by
   Gmail id. Nothing is deleted.
 - **No journal.** Every step is worked out again from the two servers; the
   destination is searched for the Message-ID before each append. One
