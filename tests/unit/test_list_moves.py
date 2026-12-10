@@ -42,6 +42,21 @@ class Msg:
     size: int | None = 1000
     flags: set[bytes] = field(default_factory=lambda: {b"\\Seen"})
     parts: list[Part] | None = field(default_factory=lambda: [("text", "plain", 400)])
+    # What a part holds, by part number. A part with no entry holds filler
+    # of the size its structure states.
+    bodies: dict[str, bytes] = field(default_factory=dict)
+    # Transfer encoding by part number, where not the usual one.
+    encodings: dict[str, str] = field(default_factory=dict)
+
+    def body(self, section: str) -> bytes | None:
+        if section in self.bodies:
+            return self.bodies[section]
+        if self.parts is None or not section.isdigit():
+            return None
+        index = int(section) - 1
+        if not 0 <= index < len(self.parts):
+            return None
+        return b"x" * self.parts[index][2]
 
     def envelope(self) -> Envelope:
         mailbox, host = self.sender.split("@")
@@ -58,9 +73,13 @@ class Msg:
             (
                 kind.encode(), sub.encode(),
                 (b"name", b"file.pdf") if sub == "pdf" else (b"charset", b"utf-8"),
-                None, None, b"base64" if sub == "pdf" else b"7bit", size,
+                None, None,
+                self.encodings.get(
+                    str(number), "base64" if sub == "pdf" else "7bit"
+                ).encode(),
+                size,
             )
-            for kind, sub, size in self.parts
+            for number, (kind, sub, size) in enumerate(self.parts, start=1)
         ]
         return leaves[0] if len(leaves) == 1 else (leaves, b"mixed")
 
@@ -78,6 +97,8 @@ class Server:
         self.expunged: list[tuple[str, list[int]]] = []
         self.moved: list[tuple[str, list[int]]] = []
         self.fetches = 0
+        self.body_fetches = 0
+        self.answers_bodies = True
         self.before: dict[str, Callable[..., None]] = {}
         self._imap = SimpleNamespace(untagged_responses={})
 
@@ -133,6 +154,15 @@ class Server:
                 out[uid][b"RFC822.SIZE"] = msg.size
                 out[uid][b"FLAGS"] = tuple(msg.flags)
                 out[uid][b"BODYSTRUCTURE"] = msg.structure()
+            for item in items:
+                if not item.startswith("BODY.PEEK["):
+                    continue
+                section = item[len("BODY.PEEK["):-1]
+                content = msg.body(section)
+                if self.answers_bodies and content is not None:
+                    out[uid][f"BODY[{section}]".encode()] = content
+        if any(item.startswith("BODY.PEEK[") for item in items):
+            self.body_fetches += 1
         return out
 
     def copy(self, uids: list[int], destination: str) -> list[None]:
@@ -782,7 +812,271 @@ class TestReviewHardening:
         assert out["rows_not_reached"] >= 1
 
 
+def shorter_keep(world: World, uid: int = 1, keep: int = 2) -> None:
+    """The keep copy holds the same file, stored without its last line break.
+
+    Seen on real mail: the copy a server stored itself ends each part two
+    bytes sooner than the one a mail program appended.
+    """
+    stored = b"QUJDREVGR0g="  # one line of base64
+    for number, tail in ((uid, b"\r\n"), (keep, b"")):
+        message = world.news[number]
+        message.parts = [("text", "plain", 400), ("application", "pdf", len(stored + tail))]
+        message.bodies = {"2": stored + tail}
+    world.news[keep].size = 1500  # larger overall: its headers are longer
+
+
+class TestContentCheck:
+    """A keep copy with a smaller part passes only if the part holds the same."""
+
+    def test_the_same_file_stored_two_bytes_shorter_passes(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2), (3, 4)])
+        shorter_keep(world)
+        out = world.preview()
+        assert out["to_move"] == 2
+        assert out["left_out"] == {}
+        assert out["passed_by_content"] == [{"mailbox": "News", "uid": 1}]
+
+    def test_rows_that_needed_no_reading_are_not_listed(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        out = world.preview()
+        assert out["passed_by_content"] == []
+        assert world.server.body_fetches == 0
+
+    def test_text_that_differs_only_in_its_last_line_break_passes(
+        self, tmp_path: Path
+    ) -> None:
+        world = World(tmp_path, [(1, 2)])
+        world.news[1].parts = [("text", "plain", 9)]
+        world.news[1].bodies = {"1": b"Hello\r\n\r\n"}
+        world.news[2].parts = [("text", "plain", 7)]
+        world.news[2].bodies = {"1": b"Hello\r\n"}
+        assert world.preview()["to_move"] == 1
+
+    def test_a_file_that_holds_something_else_is_refused(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.news[2].bodies = {"2": b"QUJDREVGR0c="}  # same length, another file
+        out = world.preview()
+        assert out["to_move"] == 0
+        assert out["left_out"] == {"keep_parts_differ": 1}
+        assert out["passed_by_content"] == []
+
+    def test_a_file_cut_short_is_refused(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.news[2].parts = [("text", "plain", 400), ("application", "pdf", 8)]
+        world.news[2].bodies = {"2": b"QUJDREVG"}
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_a_part_that_does_not_come_back_whole_is_no_verdict(
+        self, tmp_path: Path
+    ) -> None:
+        # The keep copy answers with the very same file, but one byte
+        # short of the size its structure states: only the length rule
+        # stands between this and a pass.
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.news[2].parts = [("text", "plain", 400), ("application", "pdf", 13)]
+        out = world.preview()
+        assert out["to_move"] == 0 and out["left_out"] == {}
+        assert out["rows_not_reached"] == 1
+        world.preview()
+        assert world.server.body_fetches == 2  # not remembered: read again
+
+    def test_text_that_lost_a_line_is_refused(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        world.news[1].parts = [("text", "plain", 14)]
+        world.news[1].bodies = {"1": b"Hello\r\nWorld\r\n"}
+        world.news[2].parts = [("text", "plain", 7)]
+        world.news[2].bodies = {"1": b"Hello\r\n"}
+        world.news[2].size = 1500
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_a_file_may_not_differ_even_in_blank_space(self, tmp_path: Path) -> None:
+        # The allowance for line endings is for the message text only.
+        world = World(tmp_path, [(1, 2)])
+        for uid, content in ((1, b"Hello  \r\n"), (2, b"Hello\r\n")):
+            world.news[uid].parts = [("text", "plain", 400), ("text", "pdf", len(content))]
+            world.news[uid].bodies = {"2": content}
+            world.news[uid].encodings = {"2": "7bit"}
+        world.news[2].size = 1500
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_the_second_of_two_smaller_parts_decides_too(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        same, other = b"QUJDREVGR0g=", b"QUJDREVGR0c="
+        for uid, tail, second in ((1, b"\r\n", same), (2, b"", other)):
+            world.news[uid].parts = [
+                ("application", "pdf", len(same + tail)),
+                ("application", "pdf", len(second + tail)),
+            ]
+            world.news[uid].bodies = {"1": same + tail, "2": second + tail}
+        world.news[2].size = 1500
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_an_answer_for_one_of_the_two_is_no_verdict(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.news[2].bodies = {"2": None}  # type: ignore[dict-item]
+        out = world.preview()
+        assert out["to_move"] == 0 and out["rows_not_reached"] == 1
+
+    def test_a_larger_part_under_another_encoding_is_read(self, tmp_path: Path) -> None:
+        # Sizes are of the encoded part: base64 of less can be longer
+        # than the plain bytes of more.
+        world = World(tmp_path, [(1, 2)])
+        world.news[1].parts = [("text", "plain", 400), ("application", "pdf", 8)]
+        world.news[1].bodies = {"2": b"ABCDEFGH"}
+        world.news[1].encodings = {"2": "8bit"}
+        world.news[2].parts = [("text", "plain", 400), ("application", "pdf", 8)]
+        world.news[2].bodies = {"2": b"QUJDRA=="}  # base64 of ABCD only
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+        world.news[2].parts = [("text", "plain", 400), ("application", "pdf", 12)]
+        world.news[2].bodies = {"2": b"QUJDREVGR0g="}  # the whole of it
+        out = world.preview()
+        assert out["to_move"] == 1
+        assert out["passed_by_content"] == [{"mailbox": "News", "uid": 1}]
+
+    def test_a_verdict_is_not_used_for_another_mailbox(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        assert world.preview()["to_move"] == 1
+        old = copy.deepcopy({1: world.news[1], 2: world.news[2]})
+        old[2].bodies = {"2": b"QUJDREVGR0c="}  # same numbers, another file
+        world.server.box("Old", old)
+        world.rows = [row(1, 2, mailbox="Old")]
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_a_verdict_is_not_used_for_another_login(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        assert world.preview()["to_move"] == 1
+        world.connector._email = "other@icloud.com"
+        world.news[2].bodies = {"2": b"QUJDREVGR0c="}
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_a_login_that_is_not_known_remembers_nothing(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.connector._email = None  # type: ignore[assignment]
+        world.preview()
+        world.preview()
+        assert world.server.body_fetches == 2
+
+    def test_a_part_too_large_to_read_is_refused_unread(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(lm, "PART_BYTES_LIMIT", 10)
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+        assert world.server.body_fetches == 0
+
+    def test_text_under_a_wrong_encoding_label_is_refused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The label tool lets such a copy through; here the original would
+        # leave the mailbox, so only a plain match will do.
+        monkeypatch.setattr(lm, "_same_content", lambda *a: (lm._OK_MISLABELLED, ""))
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_no_answer_is_not_a_verdict(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2), (3, 4)])
+        shorter_keep(world)
+        world.server.answers_bodies = False
+        out = world.preview()
+        assert out["to_move"] == 1  # the pair that needed no reading
+        assert out["left_out"] == {}
+        assert out["rows_not_reached"] == 1
+        world.server.answers_bodies = True
+        assert world.preview()["to_move"] == 2  # nothing was remembered against it
+
+    def test_reading_stops_when_the_time_is_up(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2), (3, 4), (5, 6)])
+        for uid, keep in ((1, 2), (3, 4), (5, 6)):
+            shorter_keep(world, uid, keep)
+        ticks = iter([0.0])
+        out = world.preview(time_budget=20.0, clock=lambda: next(ticks, 30.0))
+        assert out["to_move"] >= 1  # the first read is always made
+        assert out["to_move"] + out["rows_not_reached"] == 3
+        assert out["rows_not_reached"] >= 1
+        assert out["left_out"] == {}
+
+    def test_what_was_read_is_not_read_again(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.preview()
+        assert world.server.body_fetches == 1
+        out = world.preview()
+        assert out["to_move"] == 1
+        assert out["passed_by_content"] == [{"mailbox": "News", "uid": 1}]
+        assert world.server.body_fetches == 1
+
+    def test_a_refusal_is_remembered_too(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.news[2].bodies = {"2": b"QUJDREVGR0c="}
+        world.preview()
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+        assert world.server.body_fetches == 1
+
+    def test_a_rebuilt_mailbox_is_read_afresh(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.preview()
+        world.server.validity["News"] = 8
+        world.rows = [row(1, 2, uidvalidity=8)]
+        world.news[2].bodies = {"2": b"QUJDREVGR0c="}
+        assert world.preview()["left_out"] == {"keep_parts_differ": 1}
+
+    def test_commit_moves_a_row_passed_by_content(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        out = world.run()
+        assert out["moved"] == 1 and out["outcome"] == "complete"
+        assert 1 not in world.news and 2 in world.news
+        assert world.server.body_fetches == 1  # the preview's reading stands
+
+    def test_commit_with_nothing_remembered_reads_again(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        preview_id = world.preview()["preview_id"]
+        world.store.memory = lm.ContentMemory()
+        assert world.commit(preview_id)["moved"] == 1
+        assert world.server.body_fetches == 2
+
+    def test_commit_without_an_answer_moves_nothing(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        preview_id = world.preview()["preview_id"]
+        world.store.memory = lm.ContentMemory()
+        world.server.answers_bodies = False
+        out = world.commit(preview_id)
+        assert out["moved"] == 0
+        assert out["left_out_now"] == {"content_not_read": 1}
+        assert 1 in world.news and world.server.copies == []
+
+    def test_the_bare_check_reads_content_and_fails_closed(self, tmp_path: Path) -> None:
+        # The path that finishes an interrupted chunk: no memory, no clock.
+        world = World(tmp_path, [(1, 2)])
+        shorter_keep(world)
+        world.server.select_folder("News", readonly=True)
+        assert lm.check_pairs(world.server, {1: 2}, {1: "m1@x"}).refused == {}
+        world.server.answers_bodies = False
+        verdict = lm.check_pairs(world.server, {1: 2}, {1: "m1@x"})
+        assert verdict.refused == {1: "content_not_read"}
+
+
 class TestCheckPairs:
+    def test_a_message_cannot_be_its_own_keep_copy(self, tmp_path: Path) -> None:
+        world = World(tmp_path, [(1, 2)])
+        world.server.select_folder("News", readonly=True)
+        verdict = lm.check_pairs(world.server, {1: 1}, {1: "m1@x"})
+        assert verdict.refused == {1: "keep_missing"}
+
     def test_no_fetch_for_rows_that_are_not_there(self, tmp_path: Path) -> None:
         world = World(tmp_path, [(1, 2)])
         world.news.pop(1)

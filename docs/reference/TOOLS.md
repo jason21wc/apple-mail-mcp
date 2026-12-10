@@ -1169,9 +1169,11 @@ The file is refused whole, as badly built, when:
 | `keep_differs` | The two are the same message: Message-ID, sender, subject and Date header agree |
 | `size_unknown` | The server reported a size for both |
 | `keep_smaller` | The keep copy is not smaller. Compared exactly: one byte smaller is smaller |
-| `keep_parts_differ` | The two have the same kinds of parts in the same places, and no part of the keep copy is smaller. A larger total cannot stand in for a missing attachment |
+| `keep_parts_differ` | The two have the same kinds of parts in the same places, and no part of the keep copy is smaller, or a smaller one holds exactly the same once both are read and decoded. A larger total cannot stand in for a missing attachment |
 
-What each part holds is not read. Read `left_out` before committing: a large count under one reason usually means the list was built wrongly, not that the mail differs.
+A part is read only where the keep copy's is the smaller one, or the two are stored under different transfer encodings. The first happens on real mail: a server may store the same file with or without a final line break, two bytes apart. The two parts are read from the server without marking anything read, decoded, and compared byte for byte; the text of the message itself may differ only in line endings and blank space at the end of a line or of the text. Otherwise a part that is the same size or larger in the keep copy is taken on its size. The row is left out as `keep_parts_differ` when a part that has to be read is over 2 MB (it is not read), cannot be decoded cleanly, or is text that matches only once a wrong encoding label is set aside. Rows held this way are listed in `passed_by_content`.
+
+Read `left_out` before committing: a large count under one reason usually means the list was built wrongly, not that the mail differs.
 
 **Parameters:**
 
@@ -1192,6 +1194,7 @@ What each part holds is not read. Read `left_out` before committing: a large cou
   "left_out": {"keep_parts_differ": 6, "stale": 3},
   "left_out_uids": {"stale": [{"mailbox": "Archive/2019", "uid": 412}]},
   "state_only_on_moved": {"flagged": [], "unread": [{"mailbox": "INBOX", "uid": 88}]},
+  "passed_by_content": [{"mailbox": "INBOX", "uid": 40}],
   "samples": [{"mailbox": "INBOX", "uid": 88, "keep_uid": 91, "subject": "...", "sender": "..."}],
   "rows_not_reached": 0,
   "preview_id": "…",
@@ -1202,7 +1205,8 @@ What each part holds is not read. Read `left_out` before committing: a large cou
 
 - `left_out_uids` lists up to 200 rows per reason; `lists_truncated_at` appears when there were more.
 - `state_only_on_moved`: rows that qualify, but where only the message being moved is flagged or unread. They are still held. Tell the user: that state goes to the destination with the message.
-- `rows_not_reached`: the preview works for about 20 seconds. Rows it did not get to are **not** known to fail. Commit what is held, then preview the same file again: rows already moved come back `stale` at once, so each round gets further.
+- `passed_by_content`: rows held only because a smaller part of the keep copy was read and holds the same (up to 200 listed).
+- `rows_not_reached`: the preview works for about 20 seconds. Reading parts is the slow step; a row whose parts there was no time to read, or that the server did not return whole, is counted here, and what was read is remembered until the server restarts, so the next preview gets further. Rows it did not get to are **not** known to fail. Commit what is held, then preview the same file again: rows already moved come back `stale` at once, so each round gets further.
 - `interrupted_pending`: an earlier move was cut off part-way in one of these mailboxes. A `preview_id` is issued even when nothing else is held, because the commit is what settles it.
 - `preview_id` is null when nothing is held.
 
@@ -1240,14 +1244,14 @@ Move the messages a `preview_move_by_list` result is holding. Fork-local.
 ```
 
 - `outcome`: `"complete"`, `"more"` (call again), or `"failed"` (IMAP failed part-way; `error` says why, and calling again is safe because nothing is moved twice).
-- `left_out_now` uses the preview's reasons. A mailbox rebuilt since the preview has all its rows left as `stale`; the other mailboxes are not affected.
+- `left_out_now` uses the preview's reasons, and `content_not_read` when a part had to be read again (what the preview read is no longer remembered) and did not come back whole; that row stays where it is, so preview again. A mailbox rebuilt since the preview has all its rows left as `stale`; the other mailboxes are not affected.
 - `resumed`: messages whose removal an earlier interrupted call left unfinished and this call completed. **Their keep copies are checked again first.** If a keep copy no longer holds up, the originals are left in place and counted under `held_back_uncertain`; the copies already made in the destination are left too, so check those by hand. `commit_move_by_query` applies the same check when it is the one to find such a chunk.
 - `awaiting_copy_check`, `server_slow`, `retry_after_seconds`, `moved_unconfirmed`, `remaining_unverified`: as for `commit_move_by_query`.
 - Each call that moves anything appends a line per mailbox to `~/.apple_mail_mcp/query_move_receipts.jsonl`, with `keep_uids` (which copy each message was moved in favour of).
 
 **Limits.**
 
-- The check compares headers, sizes and the shape of the parts, not what each part holds.
+- The check compares headers, sizes and the shape of the parts. What a part holds is read only where the keep copy's is the smaller one or is stored under another transfer encoding; elsewhere a part is taken on its size.
 - A keep copy could be removed by something else in the moment between a chunk's check and its move. The window is one chunk.
 - Moving to a Trash mailbox asks the user to confirm first, on the same terms as `delete_messages`. A folder such as `_To Delete` is an ordinary mailbox and does not prompt; `max_count` is the bound.
 

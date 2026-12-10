@@ -7,7 +7,8 @@ file is taken on trust. A row is moved only when, read live from the server,
 * the message is there and is the one the row names (by Message-ID), and
 * the copy being kept is there, is the same message (Message-ID, sender,
   subject and Date), is not smaller, and has the same parts in the same
-  places, none of them smaller.
+  places, none of them smaller, or, where one is smaller, holding the same
+  thing once both are read and decoded.
 
 The check runs for the preview and again for every chunk immediately before
 it moves, in the same connection. The moving itself is ``query_moves``'
@@ -16,8 +17,11 @@ cannot disagree about a half-finished chunk. A chunk interrupted after its
 copy carries its keep copies in the journal, and whichever tool later
 finishes it checks them again first.
 
-Limits. It compares headers, sizes and the shape of the parts, not what each
-part holds. A keep copy could still be removed by something else in the
+Limits. It compares headers, sizes and the shape of the parts. What a part
+holds is read only where the keep copy's is the smaller one (seen on real
+mail: a server stores the same file with or without a final line break, two
+bytes apart) or is stored under another transfer encoding; otherwise a part
+that is the same size or larger in the keep copy is taken on its size. A keep copy could still be removed by something else in the
 moment between a chunk's check and its move. Nothing is deleted here either
 way: the messages go to the destination mailbox.
 
@@ -44,13 +48,20 @@ from .attachment_exports import _envelope_fields
 from .exceptions import MailMailboxNotFoundError
 from .imap_connector import _reject_control_chars
 from .label_lists import (
+    _OK,
+    _OK_MISLABELLED,
+    _WRONG_LENGTH,
     MESSAGE_ID_LIMIT,
+    PART_BYTES_LIMIT,
+    ContentMemory,
     _bare_id,
     _body_parts,
     _is_trash_like,
+    _Leaf,
     _lower,
     _name,
     _open_list,
+    _same_content,
     _same_moment,
     _squash,
     _whole,
@@ -76,8 +87,14 @@ UID_LIST_LIMIT = 200
 
 REASONS = (
     "stale", "keep_missing", "keep_differs", "size_unknown", "keep_smaller",
-    "keep_parts_differ",
+    "keep_parts_differ", "content_not_read",
 )
+NOT_READ = "content_not_read"
+"""A keep part is smaller and what the two hold could not be read this time.
+Never grounds for moving. A preview counts such a row as not reached."""
+# Inside a check only, never reported: the parts line up but one of the keep
+# copy's is smaller, so what the two hold has to be read.
+_CONTENT = "needs_content_check"
 _DRAFT_NAMES = frozenset({"drafts", "draft"})
 _FETCH_ITEMS = ["ENVELOPE", "RFC822.SIZE", "FLAGS", "BODYSTRUCTURE"]
 
@@ -213,6 +230,8 @@ class Verdict:
     """What the server said about a set of (message, keep copy) pairs."""
 
     refused: dict[int, str] = field(default_factory=dict)  # uid -> reason
+    # Passed only because a smaller keep part was read and held the same.
+    by_content: list[int] = field(default_factory=list)
     flagged_only: list[int] = field(default_factory=list)
     unread_only: list[int] = field(default_factory=list)
     shown: dict[int, dict[str, str]] = field(default_factory=dict)
@@ -265,19 +284,150 @@ def _compare_sizes(mine: dict[bytes, Any], kept: dict[bytes, Any]) -> str | None
         return "size_unknown"
     if keep_size < size:  # exact: one byte smaller is smaller
         return "keep_smaller"
+    unsettled = _unsettled_parts(mine, kept)
+    if unsettled is None:
+        # A larger total can hide a missing attachment; the parts cannot.
+        return "keep_parts_differ"
+    if not unsettled:
+        return None
+    if any(
+        max(ours.size, theirs.size) > PART_BYTES_LIMIT
+        for ours, theirs in unsettled
+    ):
+        return "keep_parts_differ"  # too large to read, so not compared
+    return _CONTENT
+
+
+def _unsettled_parts(
+    mine: dict[bytes, Any], kept: dict[bytes, Any]
+) -> list[tuple[_Leaf, _Leaf]] | None:
+    """The parts whose sizes do not settle it, each with its twin.
+
+    That is a part of which the keep copy's is the smaller, and a part
+    the two store under different transfer encodings: sizes are of the
+    encoded part, so there a larger one can still hold less.
+
+    None when the two do not have the same kinds of parts in the same
+    places, or either structure cannot be read.
+    """
     parts = _body_parts(mine.get(b"BODYSTRUCTURE"))
     keep_parts = _body_parts(kept.get(b"BODYSTRUCTURE"))
     if (
         parts is None or keep_parts is None
         or [leaf.shape() for leaf in parts] != [leaf.shape() for leaf in keep_parts]
-        or any(
-            theirs_.size < ours_.size
-            for ours_, theirs_ in zip(parts, keep_parts, strict=True)
-        )
     ):
-        # A larger total can hide a missing attachment; the parts cannot.
+        return None
+    return [
+        (ours, theirs)
+        for ours, theirs in zip(parts, keep_parts, strict=True)
+        if theirs.size < ours.size or theirs.encoding != ours.encoding
+    ]
+
+
+@dataclass
+class _Reading:
+    """How one call of the check may read what parts hold."""
+
+    memory: ContentMemory | None = None
+    scope: Any = None  # names the mailbox the UIDs belong to; None: remember nothing
+    spent: Callable[[], bool] | None = None
+    started: bool = False
+
+
+def _read_parts(
+    client: Any, uid: int, keep: int, pairs: list[tuple[_Leaf, _Leaf]]
+) -> tuple[str, str] | None:
+    """Read the given parts of both messages and compare what they hold.
+
+    Peeked at, so nothing is marked read. None when any of them did not
+    come: nothing was seen, which is neither "the same" nor "different".
+    """
+    wanted = [f"BODY.PEEK[{ours.section}]" for ours, _theirs in pairs]
+    got = client.fetch([uid, keep], wanted)
+    one, other = got.get(uid) or {}, got.get(keep) or {}
+    answers = [f"BODY[{ours.section}]".encode() for ours, _theirs in pairs]
+    if any(one.get(name) is None or other.get(name) is None for name in answers):
+        return None
+    for (ours, theirs), name in zip(pairs, answers, strict=True):
+        status, why = _same_content(ours, theirs, one[name], other[name])
+        if status != _OK:
+            return status, why
+    return _OK, ""
+
+
+def _content_reason(
+    client: Any,
+    uid: int,
+    keep: int,
+    mine: dict[bytes, Any],
+    kept: dict[bytes, Any],
+    reading: _Reading,
+) -> str | None:
+    """Settle a pair whose keep copy has a smaller part by what the parts hold.
+
+    None when every such part holds the same in both. A message's content
+    cannot change under one UIDVALIDITY and UID, so a verdict reached by
+    reading both in full is remembered; a read that got no answer is not.
+    """
+    pairs = _unsettled_parts(mine, kept)
+    if not pairs:
+        return "keep_parts_differ"  # nothing to read is not "the same"
+    key = None
+    if reading.memory is not None and reading.scope is not None:
+        # The sizes are part of the name, so a remembered verdict is only
+        # ever used for the very parts it was reached on.
+        seen = tuple((ours.section, ours.size, theirs.size) for ours, theirs in pairs)
+        key = (reading.scope, uid, keep, seen)
+    known = reading.memory.get(key) if reading.memory is not None else None
+    if known is None:
+        if reading.started and reading.spent is not None and reading.spent():
+            return NOT_READ
+        reading.started = True  # the first read is always made, so calls get on
+        known = _read_parts(client, uid, keep, pairs)
+        if known is None or known[1].endswith(_WRONG_LENGTH):
+            # No answer, or not the whole part: nothing was seen, and it
+            # may be a passing fault of the read. Not remembered.
+            return NOT_READ
+        if reading.memory is not None:
+            reading.memory.put(key, known)
+    # Only a plain match will do. Text that matches only once a wrong
+    # encoding label is set aside (which the label tool accepts) does not:
+    # here the other copy leaves the mailbox.
+    if known[0] == _OK_MISLABELLED:
         return "keep_parts_differ"
-    return None
+    return None if known[0] == _OK else "keep_parts_differ"
+
+
+def _settle_pair(
+    client: Any,
+    uid: int,
+    keep: int,
+    fetched: dict[int, dict[bytes, Any]],
+    message_id: str,
+    reading: _Reading,
+    verdict: Verdict,
+) -> None:
+    """Put one pair, both of which the search found, into the verdict."""
+    mine, kept = fetched.get(uid), fetched.get(keep)
+    if kept is not None and "\\deleted" in _flags(kept):
+        kept = None  # marked for removal since the search a moment ago
+    reason = _compare(mine, kept, message_id)
+    if reason == _CONTENT:
+        assert mine is not None and kept is not None
+        reason = _content_reason(client, uid, keep, mine, kept, reading)
+        if reason is None:
+            verdict.by_content.append(uid)
+    if reason is not None:
+        verdict.refused[uid] = reason
+        return
+    assert mine is not None and kept is not None
+    fields = _envelope_fields(mine)
+    verdict.shown[uid] = {"subject": fields["subject"], "sender": fields["sender"]}
+    flags, keep_flags = _flags(mine), _flags(kept)
+    if "\\flagged" in flags and "\\flagged" not in keep_flags:
+        verdict.flagged_only.append(uid)
+    if "\\seen" not in flags and "\\seen" in keep_flags:
+        verdict.unread_only.append(uid)
 
 
 def check_pairs(
@@ -286,6 +436,9 @@ def check_pairs(
     message_ids: dict[int, str],
     *,
     deleted_ok: bool = False,
+    memory: ContentMemory | None = None,
+    scope: Any = None,
+    spent: Callable[[], bool] | None = None,
 ) -> Verdict:
     """Check each message against its keep copy, in the selected mailbox.
 
@@ -295,15 +448,25 @@ def check_pairs(
 
     ``deleted_ok`` is for finishing an interrupted move, where the original
     may already carry the deleted flag. The keep copy never may.
+
+    A pair whose keep copy has a smaller part, or one stored under another
+    transfer encoding, is settled by reading those parts from both. ``memory`` and ``scope`` (which must name the server,
+    login, mailbox and UIDVALIDITY) let a verdict reached that way be
+    reused. Once ``spent`` says the time is up, pairs not yet read are
+    refused as ``content_not_read``, as is one the server gave no answer
+    for; without ``spent`` every pair is read.
     """
     verdict = Verdict()
+    reading = _Reading(memory=memory, scope=scope, spent=spent)
     if not pairs:
         return verdict
     alive = _found(client, sorted({*pairs, *pairs.values()}), undeleted=True)
     there = _found(client, sorted(pairs), undeleted=False) if deleted_ok else alive
     ready: dict[int, int] = {}
     for uid, keep in pairs.items():
-        if uid not in there:
+        if keep == uid:
+            verdict.refused[uid] = "keep_missing"  # no other copy is named
+        elif uid not in there:
             verdict.refused[uid] = "stale"
         elif keep not in alive:
             verdict.refused[uid] = "keep_missing"
@@ -320,21 +483,9 @@ def check_pairs(
         if int(uid) in wanted and data.get(b"ENVELOPE") is not None
     }
     for uid, keep in ready.items():
-        mine, kept = fetched.get(uid), fetched.get(keep)
-        if kept is not None and "\\deleted" in _flags(kept):
-            kept = None  # marked for removal since the search a moment ago
-        reason = _compare(mine, kept, message_ids.get(uid, ""))
-        if reason is not None:
-            verdict.refused[uid] = reason
-            continue
-        assert mine is not None and kept is not None
-        fields = _envelope_fields(mine)
-        verdict.shown[uid] = {"subject": fields["subject"], "sender": fields["sender"]}
-        flags, keep_flags = _flags(mine), _flags(kept)
-        if "\\flagged" in flags and "\\flagged" not in keep_flags:
-            verdict.flagged_only.append(uid)
-        if "\\seen" not in flags and "\\seen" in keep_flags:
-            verdict.unread_only.append(uid)
+        _settle_pair(
+            client, uid, keep, fetched, message_ids.get(uid, ""), reading, verdict
+        )
     return verdict
 
 
@@ -371,6 +522,9 @@ class ListStore:
         self.ttl = ttl
         self._clock = clock
         self.inner = inner if inner is not None else qm.PreviewStore(ttl, clock)
+        # What reading parts has shown, so a commit, or the next preview of
+        # a long list, does not read the same pairs again.
+        self.memory = ContentMemory()
         self._entries: dict[str, ListEntry] = {}
         self._lock = threading.Lock()
 
@@ -445,8 +599,11 @@ class _Work:
     started: float
     seconds: float
     clock: Callable[[], float]
+    memory: ContentMemory | None = None
+    identity: tuple[Any, Any] = (None, None)
     left_out: _Tally = field(default_factory=_Tally)
     state: _Tally = field(default_factory=_Tally)
+    by_content: _Tally = field(default_factory=_Tally)
     samples: list[dict[str, Any]] = field(default_factory=list)
     plans: list[_Plan] = field(default_factory=list)
     batches: int = 0
@@ -458,14 +615,31 @@ class _Work:
         return self.clock() - self.started >= self.seconds
 
 
+def _scope(identity: tuple[Any, Any], mailbox: str, uidvalidity: int | None) -> Any:
+    """What a pair of UIDs must be named with for a verdict on it to keep."""
+    if uidvalidity is None or any(part is None for part in identity):
+        return None  # not known exactly: remember nothing
+    return (*identity, qm._mailbox_key(mailbox), uidvalidity)
+
+
 def _check_batch(client: Any, batch: list[Row], plan: _Plan, work: _Work) -> None:
     verdict = check_pairs(
         client,
         {row.uid: row.keep_uid for row in batch},
         {row.uid: row.message_id for row in batch},
+        memory=work.memory,
+        scope=_scope(work.identity, plan.mailbox, plan.uidvalidity),
+        spent=work.spent,
     )
+    for uid in verdict.by_content:
+        work.by_content.add("passed", plan.mailbox, uid)
     for row in batch:
         reason = verdict.refused.get(row.uid)
+        if reason == NOT_READ:
+            # Not looked at, so not a finding about the mail: the next
+            # preview takes it up where this one stopped.
+            work.not_reached += 1
+            continue
         if reason is not None:
             work.left_out.add(reason, row.mailbox, row.uid)
             continue
@@ -561,7 +735,10 @@ def preview(
             "destination_mailbox must differ from every mailbox in the list"
         )
     identity = qm._identity(connector)
-    work = _Work(started=clock(), seconds=time_budget, clock=clock)
+    work = _Work(
+        started=clock(), seconds=time_budget, clock=clock,
+        memory=store.memory, identity=identity,
+    )
     with connector._session() as client:
         qm._check_server(connector, client)
         if not client.folder_exists(destination_mailbox):
@@ -587,10 +764,11 @@ def preview(
             "flagged": work.state.listed.get("flagged", []),
             "unread": work.state.listed.get("unread", []),
         },
+        "passed_by_content": work.by_content.listed.get("passed", []),
         "samples": work.samples,
         "preview_id": None,
     }
-    if work.left_out.truncated or work.state.truncated:
+    if work.left_out.truncated or work.state.truncated or work.by_content.truncated:
         result["lists_truncated_at"] = UID_LIST_LIMIT
     if pending:
         # An earlier call left chunks part-way through. An id is issued even
@@ -632,14 +810,25 @@ def preview(
 # ------------------------------------------------------------------- commit
 
 
-def _checker(part: qm.PreviewEntry) -> Callable[[Any, list[int]], dict[int, str]]:
-    """The check a chunk of this mailbox gets immediately before it moves."""
+def _checker(
+    part: qm.PreviewEntry, memory: ContentMemory | None = None
+) -> Callable[[Any, list[int]], dict[int, str]]:
+    """The check a chunk of this mailbox gets immediately before it moves.
+
+    Whether both copies are still there is asked again every time. What
+    their parts hold, where the preview had to read it, is taken from
+    ``memory`` when it is there (it cannot have changed) and read again
+    when it is not; a chunk is small, so that reading is not cut short.
+    """
+    scope = _scope(part.identity, part.source_mailbox, part.uidvalidity)
 
     def check(client: Any, uids: list[int]) -> dict[int, str]:
         return check_pairs(
             client,
             {uid: part.keep[uid] for uid in uids},
             {uid: part.message_ids[uid] for uid in uids},
+            memory=memory,
+            scope=scope,
         ).refused
 
     return check
@@ -710,7 +899,8 @@ def _run_parts(
         try:
             out = qm._commit_locked(
                 connector, store.inner, part, preview_id, part.total,
-                receipts_path, journal, left, clock, check=_checker(part),
+                receipts_path, journal, left, clock,
+                check=_checker(part, store.memory),
             )
         except qm.SelectionStaleError:
             # This mailbox was rebuilt since the preview. Its rows stay where

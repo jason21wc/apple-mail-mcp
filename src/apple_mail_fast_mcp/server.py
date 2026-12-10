@@ -3124,11 +3124,20 @@ async def preview_move_by_list(
     - both sizes are known (else ``size_unknown``) and the keep copy is not
       smaller, by even one byte (else ``keep_smaller``);
     - the two have the same kinds of parts in the same places, and no part
-      of the keep copy is smaller (else ``keep_parts_differ``), so a larger
-      total cannot hide a missing attachment.
+      of the keep copy is smaller, or a smaller one holds exactly the same
+      once both are read and decoded (else ``keep_parts_differ``), so a
+      larger total cannot hide a missing attachment.
 
-    What each part holds is not read. Read ``left_out`` before committing:
-    a large count under one reason usually means the list was built wrongly.
+    A part is read only where the keep copy's is the smaller one (a server
+    may store the same file with or without a final line break) or is
+    stored under another encoding. Rows that passed that way are listed in
+    ``passed_by_content``. Text may differ there only in line endings and
+    trailing blank space. A part over 2 MB is not read, and a part that
+    cannot be decoded cleanly is not compared: the row is left out. Reading is slow: rows there was no
+    time to read are counted in ``rows_not_reached``, and what was read is
+    remembered, so preview again to take up the rest. Read ``left_out``
+    before committing: a large count under one reason usually means the
+    list was built wrongly.
 
     Args:
         account: The account holding the messages (Mail.app name or UUID).
@@ -3144,9 +3153,12 @@ async def preview_move_by_list(
         ``state_only_on_moved`` (rows that qualify but where only the
         message being moved is ``flagged`` or ``unread``: tell the user,
         that state goes to the destination with it); ``samples`` (up to
-        three rows with subject and sender); ``rows_not_reached`` (time ran
-        out before these were checked: commit what is held, then preview
-        again; they are NOT known to fail); ``interrupted_pending`` (an
+        three rows with subject and sender); ``passed_by_content`` (rows
+        held only because a smaller part of the keep copy was read and
+        holds the same); ``rows_not_reached`` (time ran out before these
+        were checked, or the server did not return a part that had to be
+        read: commit what is held, then preview again; they are NOT known
+        to fail); ``interrupted_pending`` (an
         earlier move was cut off part-way: the next commit settles it);
         ``preview_id`` (null when nothing is held) and
         ``expires_in_seconds``.
@@ -3226,7 +3238,9 @@ async def commit_move_by_list(
     Returns:
         ``moved`` (this call); ``already_gone`` (held messages no longer in
         their mailbox); ``left_out_now`` (counts by reason, the preview's
-        reasons) and ``left_out_now_uids``; ``remaining``; ``total``;
+        reasons, and ``content_not_read`` when a part had to be read
+        again and did not come back whole: preview again) and
+        ``left_out_now_uids``; ``remaining``; ``total``;
         ``mailboxes`` (per mailbox worked on in this call); ``outcome``:
 
         - ``"complete"``: everything held has been handled.
