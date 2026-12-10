@@ -10,7 +10,10 @@ So this module never asks Mail to move. For each message, on its own:
 
 1. Look on the destination's server. If the message is already there, no
    second copy is made.
-2. Ask Mail to **copy** it into the destination mailbox.
+2. Record the copy request on disk, unless one is already recorded (then
+   only look for its arrival), and ask Mail to **copy** it into the
+   destination mailbox. A client that gives up on a slow call and calls
+   again finds the record, whichever server process answers.
 3. Wait until the destination's server shows the copy. Only that counts.
 4. Only then take the original out of the source folder, and only where
    that cannot delete anything: on a Gmail-hosted account, by removing the
@@ -23,10 +26,15 @@ moment.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import json
+import os
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 from .exceptions import (
@@ -115,36 +123,129 @@ _REFUSED_BEFORE_COPY: tuple[type[Exception], ...] = (
 Connect = Callable[[Any, str], Any]
 
 
+HOLD_FILE = "cross_account_copy_requests.json"
+
+
+def _hold_path() -> Path:
+    """Where copy requests are kept: the app's data directory, resolved now."""
+    home = os.environ.get("APPLE_MAIL_MCP_HOME")
+    return (Path(home) if home else Path.home() / ".apple_mail_mcp") / HOLD_FILE
+
+
+class HoldUnreadable(Exception):
+    """The record of earlier copy requests could not be read or written."""
+
+
+Key = tuple[str, str, str]
+
+
 class CopyRequests:
-    """Copies Mail was asked for and no server has shown yet (in memory)."""
+    """Copies Mail was asked for and no server has shown yet.
 
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    Kept on disk, under a file lock, so that every caller sees them: a call
+    made while an earlier one is still waiting on Mail, another server
+    process, and this server after a restart. A client that gave up on a
+    slow call and called again used to see none of them, and copied again.
+    """
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.time,
+        path: Callable[[], Path] = _hold_path,
+    ) -> None:
         self._clock = clock
+        self._path = path
         self._lock = threading.Lock()
-        self._asked: dict[tuple[str, str, str], float] = {}
 
-    def age(self, key: tuple[str, str, str]) -> float | None:
-        """Seconds since the copy was asked for, while it is still held."""
+    @contextlib.contextmanager
+    def _held(self) -> Iterator[dict[Key, float]]:
+        """The live requests, locked; changes are written back on exit."""
+        path = self._path()
         with self._lock:
-            asked = self._asked.get(key)
-            if asked is None:
-                return None
-            age = self._clock() - asked
-            if age >= COPY_HOLD_SECONDS:
-                del self._asked[key]
-                return None
-            return age
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path.with_suffix(".lock"), "w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    try:
+                        asked = self._read(path)
+                        before = dict(asked)
+                        now = self._clock()
+                        for key, at in list(asked.items()):
+                            # A request is let go after the hold, or when its
+                            # time is that far ahead (the clock was set back).
+                            if abs(now - at) >= COPY_HOLD_SECONDS:
+                                del asked[key]
+                        yield asked
+                        if asked != before:
+                            self._write(path, asked)
+                    finally:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError as exc:
+                raise HoldUnreadable(f"{path}: {exc}") from exc
 
-    def note(self, key: tuple[str, str, str]) -> None:
-        with self._lock:
+    @staticmethod
+    def _read(path: Path) -> dict[Key, float]:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return {}
+        try:
+            rows = json.loads(raw.decode("utf-8"))
+            return {
+                (str(r["server"]), str(r["mailbox"]), str(r["message_id"])): float(r["at"])
+                for r in rows
+            }
+        except (ValueError, TypeError, KeyError) as exc:
+            raise HoldUnreadable(
+                f"{path} could not be read ({exc}). It records copies Mail was "
+                "asked for and the destination does not show yet; without it a "
+                "copy still on its way could be made twice. Check the "
+                "destination by hand, then remove the file."
+            ) from exc
+
+    @staticmethod
+    def _write(path: Path, asked: dict[Key, float]) -> None:
+        rows = [
+            {"server": k[0], "mailbox": k[1], "message_id": k[2], "at": at}
+            for k, at in sorted(asked.items())
+        ]
+        part = path.with_suffix(".part")
+        with open(part, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(rows, indent=1))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(part, path)
+
+    def reserve(self, key: Key) -> float | None:
+        """Record a copy request, in the same step as looking for one.
+
+        Returns None when this caller may ask Mail for the copy (and the
+        request is now recorded), or the seconds since an earlier request
+        for it, which this caller must not repeat.
+        """
+        with self._held() as asked:
+            at = asked.get(key)
             now = self._clock()
-            for old in [k for k, at in self._asked.items() if now - at >= COPY_HOLD_SECONDS]:
-                del self._asked[old]
-            self._asked[key] = now
+            if at is not None:
+                return max(0.0, now - at)
+            asked[key] = now
+            return None
 
-    def clear(self, key: tuple[str, str, str]) -> None:
-        with self._lock:
-            self._asked.pop(key, None)
+    def restamp(self, key: Key) -> None:
+        """Start the hold again from now: Mail has just been asked."""
+        with self._held() as asked:
+            asked[key] = self._clock()
+
+    def clear(self, key: Key) -> None:
+        """Let go of a request Mail was never asked for.
+
+        A copy that arrived is not cleared: its hold simply runs out. The
+        destination is looked at before the hold anyway, and clearing it
+        could let a call that looked a moment before the copy showed make
+        a second one.
+        """
+        with self._held() as asked:
+            asked.pop(key, None)
 
 
 _COPY_REQUESTS = CopyRequests()
@@ -196,13 +297,31 @@ def same_account(mail: Any, one: str, other: str) -> bool:
 
 
 def _present(connector: Any, mailbox: str, rfc_id: str) -> bool:
-    """Whether ``mailbox`` on this server holds the Message-ID right now.
+    """Whether ``mailbox`` on this server holds the Message-ID right now, on
+    a message not marked deleted.
 
-    Raises when the server did not answer; an empty search is the only "no".
+    The search is for ``<id>`` first. A header written another way (no
+    angle brackets) is not found by that, and a retry would copy the
+    message again, so the bare id is searched next; what that finds counts
+    only if its Message-ID is this one. Raises when the server did not
+    answer; empty searches are the only "no".
     """
     with connector._session() as client:
         client.select_folder(mailbox, readonly=True)
-        return bool(client.search(["HEADER", "Message-ID", _bracket_message_id(rfc_id)]))
+        if client.search(["UNDELETED", "HEADER", "Message-ID", _bracket_message_id(rfc_id)]):
+            return True
+        bare = rfc_id.strip().strip("<>")
+        hits = client.search(["UNDELETED", "HEADER", "Message-ID", bare])
+        if not hits:
+            return False
+        for data in client.fetch(hits, [b"ENVELOPE"]).values():
+            raw = getattr(data.get(b"ENVELOPE"), "message_id", None)
+            # Exact: only the server's own search ignores case.
+            if isinstance(raw, bytes) and (
+                raw.decode("utf-8", "replace").strip().strip("<>") == bare
+            ):
+                return True
+        return False
 
 
 def _mailbox_refs(
@@ -395,6 +514,17 @@ def _not_arrived(script_error: str) -> tuple[str, str]:
     )
 
 
+def _hold_key(destination: Any, account: str, mailbox: str, rfc_id: str) -> Key:
+    """One copy request, named by the destination's server login (however
+    the account was spelled in the call), mailbox and Message-ID."""
+    server = _server_identity(destination)
+    return (
+        "\n".join(server) if server else account.strip().casefold(),
+        mailbox,
+        rfc_id.strip().strip("<>").casefold(),
+    )
+
+
 def _copy_and_confirm(
     mail: Any, rfc_id: str, internal: str | None, *, source_account: str,
     source_mailbox: str, account: str, destination_mailbox: str,
@@ -405,41 +535,58 @@ def _copy_and_confirm(
     None means the copy is confirmed. Otherwise the state and wording to
     report; the original has not been touched.
     """
-    key = (account.strip().casefold(), destination_mailbox, rfc_id)
+    key = _hold_key(destination, account, destination_mailbox, rfc_id)
     script_error = ""
-    held = requests.age(key)
+    try:
+        # Looked for and recorded in one step, before Mail is asked: a call
+        # that comes in while this one waits on Mail must find it.
+        held = requests.reserve(key)
+    except HoldUnreadable as exc:
+        return UNKNOWN, f"Nothing was copied: {exc}"
     if held is None:
-        if internal is None:
-            try:
-                internal = mail.find_message_by_message_id(
-                    rfc_id, account=source_account, source_mailbox=source_mailbox
-                )
-            except _LOOKUP_FAILED as exc:
-                return UNKNOWN, f"The source could not be checked; nothing was copied ({exc})."
-            if internal is None:
-                return NOT_FOUND, ""
-            if not _is_number(str(internal)):
-                return UNKNOWN, "Mail returned an id that is not a number; nothing was copied."
+        asked = False
         try:
-            answer = _copy(
-                mail, str(internal), source_account=source_account,
-                source_mailbox=source_mailbox, account=account,
-                destination_mailbox=destination_mailbox,
-            )
-        except _REFUSED_BEFORE_COPY as exc:
-            # Mail never reached the copy, so there is nothing to wait for.
-            return FAILED, (
-                f"Mail could not start the copy ({exc}). Nothing was copied "
-                "and the original was not touched."
-            )
-        except MailError as exc:
-            # The copy may or may not have gone through. The server decides.
-            answer, script_error = "", str(exc)
-        if answer == _NOT_THERE:
-            return NOT_FOUND, ""
-        # Remembered whatever Mail answered: an error does not prove that no
-        # copy is on its way, and asking again would leave two.
-        requests.note(key)
+            if internal is None:
+                try:
+                    internal = mail.find_message_by_message_id(
+                        rfc_id, account=source_account, source_mailbox=source_mailbox
+                    )
+                except _LOOKUP_FAILED as exc:
+                    return UNKNOWN, f"The source could not be checked; nothing was copied ({exc})."
+                if internal is None:
+                    return NOT_FOUND, ""
+                if not _is_number(str(internal)):
+                    return UNKNOWN, "Mail returned an id that is not a number; nothing was copied."
+            asked = True
+            try:
+                answer = _copy(
+                    mail, str(internal), source_account=source_account,
+                    source_mailbox=source_mailbox, account=account,
+                    destination_mailbox=destination_mailbox,
+                )
+            except _REFUSED_BEFORE_COPY as exc:
+                # Mail never reached the copy, so there is nothing to wait for.
+                asked = False
+                return FAILED, (
+                    f"Mail could not start the copy ({exc}). Nothing was copied "
+                    "and the original was not touched."
+                )
+            except MailError as exc:
+                # The copy may or may not have gone through. The server
+                # decides, and the request stays recorded: an error does not
+                # prove that no copy is on its way.
+                answer, script_error = "", str(exc)
+            if answer == _NOT_THERE:
+                asked = False
+                return NOT_FOUND, ""
+            # The copy script can take as long as Mail's timeout; the hold
+            # runs from when Mail answered, not from before the lookup.
+            with contextlib.suppress(HoldUnreadable):
+                requests.restamp(key)
+        finally:
+            if not asked:
+                with contextlib.suppress(HoldUnreadable):
+                    requests.clear(key)
 
     try:
         arrived = _await_arrival(destination, destination_mailbox, rfc_id, wait)
@@ -450,7 +597,6 @@ def _copy_and_confirm(
             "touched. Call again later; a copy that arrived is not made twice."
         )
     if arrived:
-        requests.clear(key)
         return None
     if held is not None:
         return NOT_VISIBLE, (
