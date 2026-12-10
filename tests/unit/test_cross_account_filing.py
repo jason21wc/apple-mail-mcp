@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import contextlib
 import re
+import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -43,6 +45,13 @@ class Server:
         self.fail_folder: str | None = None
         self.removals: list[tuple[str, tuple[str, ...]]] = []
         self.ignore_removals = False
+        # The Message-ID header as written, when not "<id>".
+        self.written: dict[str, str] = {}
+        # Messages marked \\Deleted (still listed until expunged).
+        self.deleted: set[str] = set()
+
+    def header(self, mid: str) -> str:
+        return self.written.get(mid, f"<{mid}>")
 
 
 class Client:
@@ -91,12 +100,29 @@ class Client:
                 uid for uid in range(1, len(listed) + 1)
                 if self._gmail_id(self.folder, uid) == criteria[1]
             ]
+        undeleted = criteria[0] == "UNDELETED"
+        if undeleted:
+            criteria = criteria[1:]
         assert criteria[:2] == ["HEADER", "Message-ID"]
-        wanted = criteria[2].strip("<>")
-        return [index + 1 for index, mid in enumerate(listed) if mid == wanted]
+        # Like a real server: a case-blind substring of the header as written.
+        wanted = criteria[2].casefold()
+        return [
+            index + 1 for index, mid in enumerate(listed)
+            if wanted in self.server.header(mid).casefold()
+            and not (undeleted and mid in self.server.deleted)
+        ]
 
     def fetch(self, uids: list[int], items: list[bytes]) -> dict[int, dict[bytes, Any]]:
-        assert items == [b"X-GM-MSGID"] and self.folder is not None
+        assert self.folder is not None
+        if items == [b"ENVELOPE"]:
+            listed = self.server.folders[self.folder]
+            return {
+                uid: {b"ENVELOPE": SimpleNamespace(
+                    message_id=self.server.header(listed[uid - 1]).encode()
+                )}
+                for uid in uids
+            }
+        assert items == [b"X-GM-MSGID"]
         if self.server.no_gmail_id:
             return {}
         return {uid: {b"X-GM-MSGID": self._gmail_id(self.folder, uid)} for uid in uids}
@@ -159,6 +185,9 @@ class Mail:
         if mid is None:
             return "NOTFOUND"
         behaviour = self.world.copy_behaviour.get(mid, "ok")
+        during, self.world.during_copy = self.world.during_copy, None
+        if during is not None:
+            during()
         if behaviour in ("ok", "timeout_but_arrives"):
             self.world.servers[ICLOUD].folders[DEST].append(mid)
         if behaviour.startswith("timeout"):
@@ -194,19 +223,25 @@ class World:
         self.no_imap: set[str] = set()
         self.mail = Mail(self)
         self.waits: list[float] = []
+        # Runs once, while Mail is in the middle of the next copy.
+        self.during_copy: Any = None
+        # Other names for an account (its UUID, say).
+        self.aliases: dict[str, str] = {}
 
     def connect(self, mail: Any, account: str) -> Connector:
         if account in self.no_imap:
             raise MailImapRequiredError(f"IMAP is not set up for {account}")
-        return Connector(self.servers[account])
+        return Connector(self.servers[self.aliases.get(account, account)])
 
-    def file(self, ids: list[str], source_mailbox: str = "INBOX") -> dict[str, Any]:
+    def file(
+        self, ids: list[str], source_mailbox: str = "INBOX", account: str = ICLOUD
+    ) -> dict[str, Any]:
         return filing.file_messages(
             self.mail,
             ids,
             source_account=GMAIL,
             source_mailbox=source_mailbox,
-            account=ICLOUD,
+            account=account,
             destination_mailbox=DEST,
             connect=self.connect,
             wait=self.waits.append,
@@ -720,3 +755,173 @@ class TestSameAccount:
     def test_unknown_config_is_treated_as_different(self) -> None:
         mail = self._Mail({"work": ("", 993, "")})
         assert not filing.same_account(mail, "work", "other")
+
+
+class TestARetryNeverCopiesTwice:
+    """A call that timed out on the client may still be running, or its copy
+    still on its way. Whatever calls again, from wherever, must not ask Mail
+    for a second copy."""
+
+    def test_a_call_made_while_the_first_is_still_copying_does_not_copy(self) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "accepted_only"
+        second: list[dict[str, Any]] = []
+        world.during_copy = lambda: second.append(world.file(["a@x"]))
+        world.file(["a@x"])
+        assert len(world.copies()) == 1
+        assert _states(second[0]) == ["copied_not_visible_yet"]
+
+    def test_the_hold_outlives_a_server_restart(self) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "timeout"
+        world.file(["a@x"])
+        # A new server process: nothing in memory, same data directory.
+        world.requests = filing.CopyRequests(clock=lambda: world.wall)
+        world.wall += 60
+        result = world.file(["a@x"])
+        assert len(world.copies()) == 1
+        assert _states(result) == ["copied_not_visible_yet"]
+
+    def test_the_hold_is_kept_by_server_not_by_how_the_account_is_named(self) -> None:
+        world = World(["a@x"])
+        world.aliases["F07B-UUID"] = ICLOUD
+        world.copy_behaviour["a@x"] = "accepted_only"
+        world.file(["a@x"], account=ICLOUD)
+        world.file(["a@x"], account="F07B-UUID")
+        assert len(world.copies()) == 1
+
+    def test_a_lookup_that_failed_before_the_copy_holds_nothing(self) -> None:
+        world = World(["a@x"])
+        world.lookup_fails.add("a@x")
+        assert _states(world.file(["a@x"])) == ["unknown"]
+        assert world.copies() == []
+        world.lookup_fails.clear()
+        assert _states(world.file(["a@x"])) == ["filed"]
+        assert len(world.copies()) == 1
+
+    def test_the_hold_is_written_where_the_app_keeps_its_data(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APPLE_MAIL_MCP_HOME", str(tmp_path / "home"))
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "accepted_only"
+        world.file(["a@x"])
+        held = tmp_path / "home" / "cross_account_copy_requests.json"
+        assert "a@x" in held.read_text()
+        world.servers[ICLOUD].folders[DEST].append("a@x")
+        assert _states(world.file(["a@x"])) == ["already_in_destination"]
+        assert len(world.copies()) == 1
+
+    def test_a_call_that_looked_just_before_the_copy_showed_does_not_copy(
+        self,
+    ) -> None:
+        # Call B searched the destination a moment before A's copy showed.
+        # A then confirmed arrival. B's reservation must still find A's hold.
+        world = World(["a@x"])
+        world.file(["a@x"])
+        assert world.place("a@x")[1]
+        world.wall += 30
+        key = (f"{world.servers[ICLOUD].host}\n{world.servers[ICLOUD].login}", DEST, "a@x")
+        assert world.requests.reserve(key) == 30
+
+    def test_threads_racing_for_one_message_get_one_go(self) -> None:
+        requests = filing.CopyRequests()
+        key = ("imap.other.example\nme@icloud", DEST, "a@x")
+        answers: list[float | None] = []
+        start = threading.Barrier(8)
+
+        def race() -> None:
+            start.wait()
+            answers.append(requests.reserve(key))
+
+        threads = [threading.Thread(target=race) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert answers.count(None) == 1
+
+    def test_the_hold_runs_from_when_mail_answered(self) -> None:
+        world = World(["a@x"])
+        world.copy_behaviour["a@x"] = "timeout"
+        # Mail took ten minutes over the copy script.
+        world.during_copy = lambda: setattr(world, "wall", world.wall + 600)
+        world.file(["a@x"])
+        world.wall += filing.COPY_HOLD_SECONDS - 60
+        world.file(["a@x"])
+        assert len(world.copies()) == 1
+
+    def test_a_copy_script_that_finds_no_message_holds_nothing(self) -> None:
+        world = World(["a@x"])
+        del world.by_local_id["100"]
+        assert _states(world.file(["a@x"])) == ["not_found_in_source"]
+        world.by_local_id["100"] = "a@x"
+        assert _states(world.file(["a@x"])) == ["filed"]
+
+    @pytest.mark.parametrize(
+        "content", [b"{not json", b"\xff\xfe broken", b'{"server": 1}', b"7"]
+    )
+    def test_a_damaged_hold_record_copies_nothing(
+        self, content: bytes, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APPLE_MAIL_MCP_HOME", str(tmp_path))
+        (tmp_path / "cross_account_copy_requests.json").write_bytes(content)
+        world = World(["a@x"])
+        result = world.file(["a@x"])
+        assert _states(result) == ["unknown"]
+        assert world.copies() == []
+
+    def test_an_unreadable_hold_record_copies_nothing(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APPLE_MAIL_MCP_HOME", str(tmp_path))
+        (tmp_path / "cross_account_copy_requests.json").write_text("{not json")
+        world = World(["a@x"])
+        result = world.file(["a@x"])
+        assert _states(result) == ["unknown"]
+        assert "cross_account_copy_requests.json" in result["outcomes"][0]["detail"]
+        assert world.copies() == []
+
+    def test_a_data_directory_that_cannot_be_written_copies_nothing(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "home"
+        blocker.write_text("a file where the directory should be")
+        monkeypatch.setenv("APPLE_MAIL_MCP_HOME", str(blocker))
+        world = World(["a@x"])
+        result = world.file(["a@x"])
+        assert _states(result) == ["unknown"]
+        assert world.copies() == []
+        assert world.place("a@x") == (True, False, True)
+
+
+class TestTheDestinationCheckFindsTheCopy:
+    def test_a_copy_whose_header_has_no_angle_brackets_is_found(self) -> None:
+        world = World(["a@x"])
+        world.servers[ICLOUD].folders[DEST].append("a@x")
+        world.servers[ICLOUD].written["a@x"] = "a@x"
+        assert _states(world.file(["a@x"])) == ["already_in_destination"]
+        assert world.copies() == []
+
+    def test_a_longer_id_that_contains_this_one_is_not_taken_for_it(self) -> None:
+        world = World(["a@x"])
+        world.servers[ICLOUD].folders[DEST].append("za@x")
+        assert _states(world.file(["a@x"])) == ["filed"]
+        assert len(world.copies()) == 1
+
+    def test_an_id_that_differs_only_in_case_is_not_taken_for_it(self) -> None:
+        world = World(["Ab@x"])
+        world.servers[ICLOUD].folders[DEST].append("ab@x")
+        world.servers[ICLOUD].written["ab@x"] = "ab@x"
+        assert _states(world.file(["Ab@x"])) == ["filed"]
+        assert len(world.copies()) == 1
+
+    def test_a_copy_marked_deleted_does_not_count(self) -> None:
+        world = World(["a@x"])
+        world.servers[ICLOUD].folders[DEST].append("a@x")
+        world.servers[ICLOUD].deleted.add("a@x")
+        world.copy_behaviour["a@x"] = "accepted_only"
+        result = world.file(["a@x"])
+        assert len(world.copies()) == 1
+        assert _states(result) == ["copied_not_visible_yet"]
+        assert world.place("a@x")[0]  # the original was not touched

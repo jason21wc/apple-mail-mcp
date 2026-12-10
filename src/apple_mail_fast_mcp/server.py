@@ -1902,8 +1902,9 @@ async def update_message(
         `failed`, `unknown` or `not_attempted`. A `note` says how many
         originals were left in the source folder. Each state is the
         servers' answer at that moment. A copy Mail was asked for that the
-        server does not show yet is not requested again for 15 minutes, so
-        calling again is safe. Arrival is confirmed by Message-ID
+        server does not show yet is not requested again for 15 minutes,
+        recorded on disk before Mail is asked, so calling again is safe,
+        even while an earlier call is still running or after a restart. Arrival is confirmed by Message-ID
         only: a different message with the same Message-ID already in the
         destination mailbox counts as already there.
 
