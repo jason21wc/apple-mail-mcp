@@ -596,11 +596,20 @@ for moving only when all of this holds:
 - both sizes are known (else ``size_unknown``) and the keep copy is not
   smaller, by even one byte (else ``keep_smaller``);
 - the two have the same kinds of parts in the same places, and no part
-  of the keep copy is smaller (else ``keep_parts_differ``), so a larger
-  total cannot hide a missing attachment.
+  of the keep copy is smaller, or a smaller one holds exactly the same
+  once both are read and decoded (else ``keep_parts_differ``), so a
+  larger total cannot hide a missing attachment.
 
-What each part holds is not read. Read ``left_out`` before committing:
-a large count under one reason usually means the list was built wrongly.
+A part is read only where the keep copy's is the smaller one (a server
+may store the same file with or without a final line break) or is
+stored under another encoding. Rows that passed that way are listed in
+``passed_by_content``. Text may differ there only in line endings and
+trailing blank space. A part over 2 MB is not read, and a part that
+cannot be decoded cleanly is not compared: the row is left out. Reading is slow: rows there was no
+time to read are counted in ``rows_not_reached``, and what was read is
+remembered, so preview again to take up the rest. Read ``left_out``
+before committing: a large count under one reason usually means the
+list was built wrongly.
 
 **Parameters:**
 
