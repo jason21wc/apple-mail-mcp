@@ -206,7 +206,17 @@ filter and cannot say "this one, because that one stays".
 
 - **A row is a pair.** The message to move and the copy being kept, in the
   same mailbox. The file is a claim: both are read live and must be the same
-  message, with the keep copy not smaller, in total or in any part.
+  message, with the keep copy holding everything the moved one holds.
+- **Size first, then content.** A keep copy that is at least as large in
+  every part, under the same transfer encoding, passes on the server's
+  figures alone. Where a keep part is smaller or stored under another
+  encoding, both parts are read, decoded and compared, because the same
+  attachment can be a different size on the server. Only identical content
+  passes (`passed_by_content`). Different content, or a part over 2 MiB, is
+  `keep_parts_differ`. An answer that does not arrive, or arrives short, is
+  `content_not_read`: no verdict, nothing moves, and nothing is remembered.
+  Verdicts are held for the life of the server, bound to the login, the
+  mailbox and its UIDVALIDITY, and the part sizes.
 - **Checked twice.** At preview, and again for each chunk in the connection
   that moves it, immediately before the move.
 - **One mover.** There is no second chunk loop: `query_moves._run_chunks`
