@@ -36,11 +36,15 @@ from email import message_from_bytes, policy
 from email.header import decode_header, make_header
 from typing import Any, cast
 
-from imapclient import DRAFT, IMAPClient
+from imapclient import DRAFT, SEEN, IMAPClient
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, LoginError
 from imapclient.response_types import Envelope
 
-from .draft_builder import ForwardedAttachment, extract_attachment_payloads
+from .draft_builder import (
+    ForwardedAttachment,
+    extract_attachment_payloads,
+    with_mail_draft_markers,
+)
 from .exceptions import (
     MailAnchorProbeIncompleteError,
     MailImapMoveUnsupportedError,
@@ -1904,7 +1908,15 @@ class ImapConnector:
         ``<blockquote type="cite">`` that renders as a quote on iOS
         (Mail.app bug FB11734014, issue #245). The caller builds
         ``raw_message`` via :func:`apple_mail_fast_mcp.draft_builder.build_draft_mime`.
+
+        The draft is saved the way Mail.app saves its own: already read
+        (``\\Seen``) and with Mail's draft headers
+        (:func:`~apple_mail_fast_mcp.draft_builder.with_mail_draft_markers`).
+        Without them, a draft sent from Mac Mail seconds before another
+        message stayed in iCloud Drafts after the send (live test,
+        2026-12-10).
         """
+        marked = with_mail_draft_markers(raw_message)
         with self._session() as client:
             folder = self._find_drafts_folder(
                 client
@@ -1915,7 +1927,7 @@ class ImapConnector:
                     f"(no \\Drafts SPECIAL-USE flag and none of "
                     f"{list(self._CONVENTIONAL_DRAFTS_NAMES)} present)."
                 )
-            client.append(folder, raw_message, flags=[DRAFT])
+            client.append(folder, marked, flags=[DRAFT, SEEN])
             return folder
 
     def fetch_raw_draft(self, message_id: str) -> bytes:
