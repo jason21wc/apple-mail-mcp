@@ -21,6 +21,7 @@ from email.policy import default as _default_policy
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 # A single forwarded attachment carried over from the original message:
 # (filename, maintype, subtype, payload_bytes).
@@ -153,6 +154,38 @@ def build_draft_mime(
         _attach_forwarded(msg, filename, maintype, subtype, payload)
 
     return message_id, msg.as_bytes()
+
+
+_MAIL_DRAFT_TYPE = "com.apple.mail-draft"
+
+
+def with_mail_draft_markers(raw: bytes) -> bytes:
+    """Mark a built message as a draft the way Mail.app marks its own.
+
+    Mail.app saves every draft with ``X-Universally-Unique-Identifier`` (an
+    uppercase UUID) and ``X-Uniform-Type-Identifier: com.apple.mail-draft``.
+    A connector draft without them stayed in iCloud Drafts after being sent
+    from Mac Mail seconds before another message, while a Mail-saved draft
+    sent in the same pair was retired (live test, 2026-12-10).
+
+    Each missing header is prepended, so the original bytes follow unchanged
+    and the line ending of the message's first line is reused. A header that
+    is already in the header block keeps its value. Only for drafts saved to
+    Drafts: messages sent over SMTP must not carry the draft type.
+    """
+    header_block = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0]
+    present = {
+        line.split(b":", 1)[0].strip().lower()
+        for line in re.split(rb"\r?\n", header_block)
+        if b":" in line and not line[:1].isspace()
+    }
+    eol = b"\r\n" if re.match(rb"[^\n]*\r\n", raw) else b"\n"
+    added = b""
+    if b"x-universally-unique-identifier" not in present:
+        added += b"X-Universally-Unique-Identifier: " + str(uuid4()).upper().encode() + eol
+    if b"x-uniform-type-identifier" not in present:
+        added += b"X-Uniform-Type-Identifier: " + _MAIL_DRAFT_TYPE.encode() + eol
+    return added + raw
 
 
 def reply_subject(original_subject: str) -> str:

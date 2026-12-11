@@ -3740,14 +3740,36 @@ class TestAppendDraft:
         ]
 
         conn = ImapConnector("imap.example.com", 993, "u@e.com", "pw")
-        conn.append_draft(b"raw-bytes")
+        conn.append_draft(b"Subject: Hi\r\n\r\nBody\r\n")
 
         args, kwargs = mock_client.append.call_args
         assert args[0] == "Drafts"
-        assert args[1] == b"raw-bytes"
+        assert args[1].endswith(b"Subject: Hi\r\n\r\nBody\r\n")
         flags = kwargs.get("flags", args[2] if len(args) > 2 else None)
         assert flags is not None and b"\\Draft" in list(flags)
         mock_client.logout.assert_called_once()
+
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_saved_draft_looks_like_one_mail_saved(self, mock_cls):
+        """Mail.app saves its drafts already read and with its own draft
+        headers. A connector draft without them stayed in iCloud Drafts after
+        a back-to-back send from Mac Mail (live test 2026-12-10)."""
+        mock_client = MagicMock()
+        mock_cls.return_value = mock_client
+        mock_client.list_folders.return_value = [
+            ((b"\\Drafts", b"\\HasNoChildren"), b"/", "Drafts"),
+        ]
+
+        ImapConnector("imap.example.com", 993, "u@e.com", "pw").append_draft(
+            b"Subject: Hi\r\n\r\nBody\r\n"
+        )
+
+        args, kwargs = mock_client.append.call_args
+        flags = list(kwargs.get("flags", args[2] if len(args) > 2 else ()))
+        assert b"\\Draft" in flags and b"\\Seen" in flags
+        head = args[1].split(b"\r\n\r\n", 1)[0]
+        assert b"X-Uniform-Type-Identifier: com.apple.mail-draft" in head
+        assert b"X-Universally-Unique-Identifier: " in head
 
     @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
     def test_falls_back_to_conventional_drafts_name(self, mock_cls):
