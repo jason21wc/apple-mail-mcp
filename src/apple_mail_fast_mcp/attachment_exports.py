@@ -55,7 +55,7 @@ from imapclient.exceptions import IMAPClientAbortError
 
 from . import date_windows
 from .draft_builder import extract_attachment_payloads
-from .exceptions import MailError
+from .exceptions import MailError, MailMessageUnreadableError
 from .imap_connector import (
     _decode,
     _decode_mime_header,
@@ -65,6 +65,7 @@ from .imap_connector import (
     _search_charset,
     _strip_brackets,
 )
+from .imap_fetch import FetchIssue, fetch_tolerant
 from .query_moves import (
     CommitInProgressError,
     PreviewNotFoundError,
@@ -997,6 +998,7 @@ class _Found:
     read: dict[int, dict[str, Any]] = field(default_factory=dict)
     sizes: dict[int, int] = field(default_factory=dict)
     final: bool = False  # ``result`` is already the whole answer
+    issues: list[FetchIssue] = field(default_factory=list)
 
 
 def _read_matches(
@@ -1047,7 +1049,13 @@ def _read_matches(
                 found.result["over_budget"] = True
                 return found
             chunk = uids[start:start + FETCH_CHUNK]
-            fetched = client.fetch(chunk, ["ENVELOPE", "INTERNALDATE", "RFC822.SIZE"])
+            # A message the server answers unreadably stays a match (it is
+            # read again at commit, like any message not read here) and is
+            # named in ``unreadable``.
+            fetched = fetch_tolerant(
+                client, chunk, ["ENVELOPE", "INTERNALDATE", "RFC822.SIZE"],
+                issues=found.issues, skip_unreadable=True,
+            )
             for uid in chunk:
                 data = fetched.get(uid)
                 if not data or data.get(b"ENVELOPE") is None:
@@ -1133,6 +1141,9 @@ def _preview(
         ceiling=ceiling, budget=budget, clock=clock,
     )
     result, uids, read, sizes = found.result, found.uids, found.read, found.sizes
+    unreadable = [issue.as_dict() for issue in found.issues if not issue.included]
+    if unreadable:
+        result["unreadable"] = unreadable
     if found.final:
         return result
     # The server's day, the same one the date filters use, so a preview of
@@ -1704,7 +1715,7 @@ def _classify(client: Any, entry: ExportEntry) -> None:
         return  # the next message to fetch is already known about
     ahead = [u for u in window if u not in entry.classified]
     try:
-        fetched = client.fetch(ahead, ["BODYSTRUCTURE", "RFC822.SIZE"])
+        fetched = fetch_tolerant(client, ahead, ["BODYSTRUCTURE", "RFC822.SIZE"])
     except (IMAPClientAbortError, OSError):
         raise  # a broken connection: nothing more can be asked on it
     except Exception as exc:  # noqa: BLE001 - one message's structure, say
@@ -1713,7 +1724,7 @@ def _classify(client: Any, entry: ExportEntry) -> None:
         logger.warning("structure read failed (%s); sizes only", type(exc).__name__)
         fetched = {
             uid: {b"RFC822.SIZE": data.get(b"RFC822.SIZE")}
-            for uid, data in client.fetch(ahead, ["RFC822.SIZE"]).items()
+            for uid, data in fetch_tolerant(client, ahead, ["RFC822.SIZE"]).items()
         }
     for uid in ahead:
         entry.classified.add(uid)
@@ -1839,7 +1850,7 @@ def _run(
                 began = clock()
                 in_flight = batch
                 fetched = (
-                    client.fetch(batch, ["BODY.PEEK[]", "ENVELOPE", "INTERNALDATE"])
+                    fetch_tolerant(client, batch, ["BODY.PEEK[]", "ENVELOPE", "INTERNALDATE"])
                     if batch else {}
                 )
                 in_flight = []
@@ -1861,17 +1872,29 @@ def _run(
                 took = clock() - began
                 progress.slowest = max(progress.slowest, took)
                 entry.batch_size = _next_size(entry.batch_size, took)
-    except MailError:
-        raise
+    except MailError as exc:
+        # A message the server cannot describe goes the way of any other
+        # failed fetch: smaller batches, then an error row after a few
+        # tries, so one message cannot stop the export for good.
+        if not isinstance(exc, MailMessageUnreadableError):
+            raise
+        _fetch_failed(entry, in_flight, progress, exc)
     except Exception as exc:  # noqa: BLE001 - reported to the caller
-        progress.error = str(exc) or type(exc).__name__
-        progress.timed_out = _is_timeout(exc)
-        # Smaller next time, whatever went wrong: that is also what narrows
-        # a failure down to the one message causing it.
-        entry.batch_size = max(1, entry.batch_size // 2)
-        if len(in_flight) == 1:
-            _note_fetch_failure(entry, in_flight[0], progress)
+        _fetch_failed(entry, in_flight, progress, exc)
     return progress
+
+
+def _fetch_failed(
+    entry: ExportEntry, in_flight: list[int], progress: _Progress, exc: BaseException
+) -> None:
+    """Record a failed batch and narrow the next one down to the culprit."""
+    progress.error = str(exc) or type(exc).__name__
+    progress.timed_out = _is_timeout(exc)
+    # Smaller next time, whatever went wrong: that is also what narrows a
+    # failure down to the one message causing it.
+    entry.batch_size = max(1, entry.batch_size // 2)
+    if len(in_flight) == 1:
+        _note_fetch_failure(entry, in_flight[0], progress)
 
 
 def _run_listing(
@@ -1898,8 +1921,9 @@ def _run_listing(
                 u for u in chunk
                 if u not in entry.fields or not entry.sizes.get(u)
             ]
+            garbled: dict[int, FetchIssue] = {}
             if unread:
-                _read_envelopes(connector, entry, unread)
+                garbled = _read_envelopes(connector, entry, unread)
             rows: list[dict[str, Any]] = []
             for uid in chunk:
                 row: dict[str, Any] = {
@@ -1911,7 +1935,17 @@ def _run_listing(
                     "export_key": entry.export_key,
                 }
                 fields = entry.fields.get(uid)
-                if fields is None:
+                if fields is None and uid in garbled:
+                    # Still there; the server's reply for it is unreadable.
+                    issue = garbled[uid]
+                    progress.counts["unreadable"] += 1
+                    rows.append({
+                        **row, "status": "unreadable",
+                        "message_id": _strip_brackets(issue.message_id or ""),
+                        "note": "the mail server's reply for this message "
+                        "could not be read; it is still in the folder",
+                    })
+                elif fields is None:
                     progress.counts["missing"] += 1
                     rows.append({**row, "status": "missing",
                                  "note": "gone since the preview"})
@@ -1934,8 +1968,15 @@ def _run_listing(
     return progress
 
 
-def _read_envelopes(connector: _Connector, entry: ExportEntry, uids: list[int]) -> None:
-    """Read headers of messages the preview did not get. Never a body."""
+def _read_envelopes(
+    connector: _Connector, entry: ExportEntry, uids: list[int]
+) -> dict[int, FetchIssue]:
+    """Read headers of messages the preview did not get. Never a body.
+
+    Returns the messages whose reply could not be read at all, by UID; they
+    are still in the folder and must not be recorded as gone.
+    """
+    issues: list[FetchIssue] = []
     with _reading(connector) as client:
         selected = client.select_folder(entry.mailbox, readonly=True)
         if _uidvalidity(selected) != entry.uidvalidity:
@@ -1945,7 +1986,10 @@ def _read_envelopes(connector: _Connector, entry: ExportEntry, uids: list[int]) 
             )
         for start in range(0, len(uids), FETCH_CHUNK):
             chunk = uids[start:start + FETCH_CHUNK]
-            fetched = client.fetch(chunk, ["ENVELOPE", "INTERNALDATE", "RFC822.SIZE"])
+            fetched = fetch_tolerant(
+                client, chunk, ["ENVELOPE", "INTERNALDATE", "RFC822.SIZE"],
+                issues=issues, skip_unreadable=True,
+            )
             for uid in chunk:
                 data = fetched.get(uid)
                 if data and data.get(b"ENVELOPE") is not None:
@@ -1953,6 +1997,7 @@ def _read_envelopes(connector: _Connector, entry: ExportEntry, uids: list[int]) 
                     size = data.get(b"RFC822.SIZE")
                     if isinstance(size, int) and size > 0:
                         entry.sizes[uid] = size
+    return {issue.uid: issue for issue in issues if not issue.included}
 
 
 def _note_fetch_failure(entry: ExportEntry, uid: int, progress: _Progress) -> None:
@@ -2040,6 +2085,7 @@ def commit(
         "too_large": counts["too_large"],
         "missing": counts["missing"],
         "errors": counts["errors"],
+        **({"unreadable": counts["unreadable"]} if counts["unreadable"] else {}),
         "bytes_written": progress.bytes_written,
         "slowest_batch_seconds": round(progress.slowest, 1),
         "manifest_path": str(entry.save_directory / MANIFEST_NAME),

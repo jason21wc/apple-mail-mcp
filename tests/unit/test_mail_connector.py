@@ -1369,6 +1369,39 @@ class TestAppleMailConnector:
         assert "iCloud" not in connector._imap_failure_until
         assert connector._imap_breaker_open("iCloud") is False
 
+    def test_breaker_does_not_open_for_unparseable_message_reply(
+        self, connector: AppleMailConnector
+    ) -> None:
+        """A server reply for one message that breaks IMAP syntax is not a
+        connection failure; the account stays open for IMAP, and the call
+        still falls back to AppleScript, which reads the message."""
+        from apple_mail_fast_mcp.exceptions import MailMessageUnreadableError
+        from apple_mail_fast_mcp.mail_connector import _IMAP_FALLBACK_EXCS
+
+        exc = MailMessageUnreadableError("uid 5 unreadable", [{"uid": 5}])
+        assert isinstance(exc, _IMAP_FALLBACK_EXCS)
+        connector._log_imap_fallback("iCloud", exc)
+        assert "iCloud" not in connector._imap_failure_until
+        assert connector._imap_breaker_open("iCloud") is False
+
+    def test_breaker_opens_for_a_protocol_error_that_is_not_one_message(
+        self, connector: AppleMailConnector
+    ) -> None:
+        """A ProtocolError that escapes fetch_tolerant came from SELECT,
+        SEARCH or a reply bad for many messages: keep the cooldown."""
+        from imapclient.exceptions import ProtocolError
+
+        connector._log_imap_fallback("iCloud", ProtocolError("bad SEARCH reply"))
+        assert connector._imap_breaker_open("iCloud") is True
+
+    def test_breaker_still_opens_for_connection_failure(
+        self, connector: AppleMailConnector
+    ) -> None:
+        from imapclient.exceptions import IMAPClientAbortError
+
+        connector._log_imap_fallback("iCloud", IMAPClientAbortError("socket closed"))
+        assert connector._imap_breaker_open("iCloud") is True
+
     def test_breaker_resets_after_ttl(
         self, connector: AppleMailConnector,
         monkeypatch: pytest.MonkeyPatch,
@@ -1580,6 +1613,7 @@ class TestAppleMailConnector:
             limit=5,
             body_contains=None,
             text_contains=None,
+            on_warning=None,
         )
         assert result == [{"id": "1", "subject": "S"}]
 
@@ -3393,6 +3427,7 @@ class TestAppleMailConnector:
             False,  # include_attachments
             None,  # body_contains
             None,  # text_contains
+            on_warning=None,
         )
 
     @patch.object(AppleMailConnector, "_search_messages_applescript")

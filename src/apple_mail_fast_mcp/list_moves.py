@@ -47,6 +47,7 @@ from . import query_moves as qm
 from .attachment_exports import _envelope_fields
 from .exceptions import MailMailboxNotFoundError
 from .imap_connector import _reject_control_chars
+from .imap_fetch import fetch_tolerant
 from .label_lists import (
     _OK,
     _OK_MISLABELLED,
@@ -343,7 +344,7 @@ def _read_parts(
     come: nothing was seen, which is neither "the same" nor "different".
     """
     wanted = [f"BODY.PEEK[{ours.section}]" for ours, _theirs in pairs]
-    got = client.fetch([uid, keep], wanted)
+    got = fetch_tolerant(client, [uid, keep], wanted)
     one, other = got.get(uid) or {}, got.get(keep) or {}
     answers = [f"BODY[{ours.section}]".encode() for ours, _theirs in pairs]
     if any(one.get(name) is None or other.get(name) is None for name in answers):
@@ -477,7 +478,7 @@ def check_pairs(
     wanted = {*ready, *ready.values()}
     fetched = {
         int(uid): data
-        for uid, data in client.fetch(sorted(wanted), _FETCH_ITEMS).items()
+        for uid, data in fetch_tolerant(client, sorted(wanted), _FETCH_ITEMS).items()
         # Only what was asked for, and only with an envelope: anything else
         # is not proof that the message is there.
         if int(uid) in wanted and data.get(b"ENVELOPE") is not None

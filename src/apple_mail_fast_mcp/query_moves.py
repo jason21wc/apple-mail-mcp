@@ -65,6 +65,7 @@ from .imap_connector import (
     _reject_control_chars,
     _search_charset,
 )
+from .imap_fetch import fetch_tolerant
 from .utils import rank_senders
 
 logger = logging.getLogger(__name__)
@@ -577,7 +578,7 @@ def _read_senders(
     found: dict[int, tuple[str, date | None, date | None]] = {}
     with date_windows.server_times(client):
         for chunk in _chunks(uids, FETCH_CHUNK):
-            fetched = client.fetch(chunk, ["ENVELOPE", "INTERNALDATE"])
+            fetched = fetch_tolerant(client, chunk, ["ENVELOPE", "INTERNALDATE"])
             for uid, data in fetched.items():
                 envelope = data.get(b"ENVELOPE")
                 if envelope is None:
@@ -947,7 +948,7 @@ def _message_ids(client: Any, uids: list[int]) -> dict[int, bytes]:
     wanted = set(uids)
     found: dict[int, bytes] = {}
     for chunk in _chunks(uids, FETCH_CHUNK):
-        for uid, data in client.fetch(chunk, ["ENVELOPE"]).items():
+        for uid, data in fetch_tolerant(client, chunk, ["ENVELOPE"]).items():
             message_id = getattr(data.get(b"ENVELOPE"), "message_id", None)
             # Only UIDs that were asked for: imapclient keys an unsolicited
             # FETCH reply by sequence number, which could pass for a UID.

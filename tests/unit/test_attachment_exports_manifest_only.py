@@ -520,3 +520,81 @@ class TestNothingLeftInTheFolder:
         second.mkdir()
         with ax._directory_lock(first.resolve()), ax._directory_lock(second.resolve()):
             pass
+
+
+class TestUnreadableReply:
+    """A message the server answers unparseably is named, never 'missing'."""
+
+    @staticmethod
+    def _client(messages: dict[int, dict[str, Any]], bad: int) -> StrictClient:
+        from imapclient.exceptions import ProtocolError
+
+        class Garbled(StrictClient):
+            def fetch(self, uids, parts):  # type: ignore[override]
+                if bad in uids and (
+                    "ENVELOPE" in parts
+                    or any(str(p).startswith("b'BODY.PEEK[HEADER") for p in parts)
+                    or any(isinstance(p, bytes) and p.startswith(b"BODY.PEEK[HEADER")
+                           for p in parts)
+                ):
+                    self.fetches.append((list(uids), list(parts)))
+                    raise ProtocolError("unescaped quote in ENVELOPE")
+                return super().fetch(uids, parts)
+
+        return Garbled(messages)
+
+    def test_preview_names_it_and_keeps_it_a_match(self, tmp_path: Path) -> None:
+        conn = FakeConnector(self._client(_many(4), bad=3))
+        preview = _preview(
+            conn, ax.ExportStore(), tmp_path, naming=_plain(), manifest_only=True
+        )
+        assert preview["to_export"] == 4
+        assert [u["uid"] for u in preview["unreadable"]] == [3]
+
+    def test_listing_does_not_record_it_as_gone(self, tmp_path: Path) -> None:
+        conn = FakeConnector(self._client(_many(4), bad=3))
+        store = ax.ExportStore()
+        preview = _preview(conn, store, tmp_path, naming=_plain(), manifest_only=True)
+        out = _commit(conn, store, preview["preview_id"])
+        assert out["listed"] == 3
+        assert out["missing"] == 0
+        assert out["unreadable"] == 1
+        rows = {r["uid"]: r for r in _manifest(tmp_path)}
+        assert rows["3"]["status"] == "unreadable"
+        assert "still in the folder" in rows["3"]["note"]
+
+
+class TestUnreadableReplyAtExport:
+    """One message the server cannot describe must not stop a file export."""
+
+    def test_export_moves_past_it_and_records_an_error(self, tmp_path: Path) -> None:
+        from imapclient.exceptions import ProtocolError
+
+        messages = _reports(4)
+        bad = sorted(messages)[1]
+
+        class Garbled(StrictClient):
+            def fetch(self, uids, parts):  # type: ignore[override]
+                if bad in uids and "BODY.PEEK[]" in parts:
+                    self.fetches.append((list(uids), list(parts)))
+                    raise ProtocolError("unescaped quote in ENVELOPE")
+                if bad in uids and any(
+                    isinstance(p, bytes) and p.startswith(b"BODY.PEEK[HEADER")
+                    for p in parts
+                ):
+                    raise ProtocolError("still unreadable")
+                return super().fetch(uids, parts)
+
+        conn = FakeConnector(Garbled(messages))
+        store = ax.ExportStore()
+        preview = _preview(conn, store, tmp_path, naming=_naming())
+        outcome = None
+        for _ in range(ax.FETCH_FAILURE_LIMIT + 6):
+            out = _commit(conn, store, preview["preview_id"])
+            outcome = out.get("outcome")
+            if outcome == "complete":
+                break
+        assert outcome == "complete"
+        rows = _manifest(tmp_path)
+        assert any(r["uid"] == str(bad) and r["status"] == "error" for r in rows)
+        assert sum(r["status"] == "saved" for r in rows) >= 3
