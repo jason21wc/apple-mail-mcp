@@ -22,6 +22,9 @@ message missing from a FETCH reply reads as "not there", which for a move,
 transfer or filing means "copy it again".
 
 Only ``ProtocolError`` is handled here. A connection failure still raises.
+So does a reply that fails for many messages in one call
+(``SINGLE_FALLBACK_LIMIT``): that is not one odd message, and working
+through it a message at a time would outlast the server's patience.
 """
 
 from __future__ import annotations
@@ -50,6 +53,11 @@ _HEADER_FIELDS = (
 _HEADER_ITEM = b"BODY.PEEK[HEADER.FIELDS (" + _HEADER_FIELDS + b")]"
 _HEADER_KEY_PREFIX = b"BODY[HEADER.FIELDS"
 _ID_ITEM = b"BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"
+
+SINGLE_FALLBACK_LIMIT = 10
+"""Messages in one call that may each be worked through on their own. Past
+this, the original ``ProtocolError`` is raised: each costs a few extra round
+trips, and iCloud drops a client after about 60 seconds."""
 
 REASON_REBUILT = "envelope_rebuilt_from_headers"
 """The server's ENVELOPE for this message could not be parsed; it was
@@ -108,17 +116,33 @@ def fetch_tolerant(
         # call it always was.
         return client.fetch(uids, items)
     except ProtocolError as exc:
-        if not isinstance(uids, (list, tuple)) or not uids:
+        if (
+            not isinstance(uids, (list, tuple))
+            or not uids
+            or not all(isinstance(uid, int) for uid in uids)
+        ):
             raise
         first = exc
     found: list[FetchIssue] = []
     uid_list = [int(uid) for uid in uids]
     middle = len(uid_list) // 2
-    if middle:
-        result = _fetch_split(client, uid_list[:middle], list(items), found)
-        result.update(_fetch_split(client, uid_list[middle:], list(items), found))
-    else:
-        result = _fetch_one_fallback(client, uid_list[0], list(items), first, found)
+    try:
+        if middle:
+            result = _fetch_split(client, uid_list[:middle], list(items), found)
+            result.update(
+                _fetch_split(client, uid_list[middle:], list(items), found)
+            )
+        else:
+            result = _fetch_one_fallback(
+                client, uid_list[0], list(items), first, found
+            )
+    except _TooManyBadReplies:
+        logger.warning(
+            "IMAP FETCH: replies for more than %d of %d messages could not "
+            "be parsed; giving up on this batch",
+            SINGLE_FALLBACK_LIMIT, len(uid_list),
+        )
+        raise first from None
     for issue in found:
         logger.warning(
             "IMAP FETCH: uid %s answered unparseably (%s): %s",
@@ -162,11 +186,17 @@ def _fetch_split(
         return dict(client.fetch(uids, items))
     except ProtocolError as exc:
         if len(uids) == 1:
+            if len(found) >= SINGLE_FALLBACK_LIMIT:
+                raise _TooManyBadReplies from exc
             return _fetch_one_fallback(client, uids[0], items, exc, found)
     middle = len(uids) // 2
     out = _fetch_split(client, uids[:middle], items, found)
     out.update(_fetch_split(client, uids[middle:], items, found))
     return out
+
+
+class _TooManyBadReplies(Exception):
+    """Internal: the per-call single-message budget is spent."""
 
 
 def _wants_envelope(items: list[Any]) -> bool:

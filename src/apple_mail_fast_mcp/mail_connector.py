@@ -18,7 +18,7 @@ from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, cast
 
-from imapclient.exceptions import IMAPClientError, LoginError, ProtocolError
+from imapclient.exceptions import IMAPClientError, LoginError
 
 from .draft_builder import (
     build_draft_mime,
@@ -1191,12 +1191,14 @@ class AppleMailConnector:
             )
             return
 
-        if isinstance(exc, (ProtocolError, MailMessageReadIncompleteError)):
-            # The server described one message in a way that could not be
-            # read (iCloud can garble ENVELOPE for an odd display name). The
-            # connection answered; only that message's reply was bad.
-            # Opening the breaker would turn one message into 30 s of
-            # "unchecked" for every later IMAP read on a healthy account.
+        if isinstance(exc, MailMessageReadIncompleteError):
+            # The server described particular messages in a way that could
+            # not be read, even one at a time (fetch_tolerant). The
+            # connection answered; only those replies were bad. Opening the
+            # breaker would turn them into 30 s of "unchecked" for every
+            # later IMAP read on a healthy account. A ProtocolError that
+            # gets this far is not about one message (a SELECT, SEARCH or
+            # many-message reply), so it still opens the breaker.
             logger.warning(
                 "IMAP reply for a message on %s could not be read (%s); "
                 "account left open for IMAP",

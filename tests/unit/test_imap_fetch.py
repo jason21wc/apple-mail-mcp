@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from imapclient.exceptions import IMAPClientAbortError, ProtocolError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError, ProtocolError
 from imapclient.response_parser import parse_fetch_response
 
 from apple_mail_fast_mcp.exceptions import (
@@ -22,6 +22,7 @@ from apple_mail_fast_mcp.exceptions import (
 from apple_mail_fast_mcp.imap_fetch import (
     REASON_REBUILT,
     REASON_UNREADABLE,
+    SINGLE_FALLBACK_LIMIT,
     FetchIssue,
     envelope_from_headers,
     fetch_tolerant,
@@ -129,7 +130,9 @@ def test_bad_envelope_is_rebuilt_and_others_survive() -> None:
     assert env.subject == b"Fwd: Weekly"
     assert env.message_id == b"<bad@example.com>"
     assert [(a.mailbox, a.host) for a in env.to] == [(b"sam", b"example.org")]
-    assert env.to[0].name == b"=?utf-8?Q?Sam,_Sam=E2=80=99s_Brother?="
+    # getaddresses differs a little across Python patch releases; the name
+    # must carry the person, whatever its exact bytes.
+    assert b"Sam" in env.to[0].name
     assert env.from_[0].name == b"Pat Example"
     assert env.sender == env.from_ and env.reply_to == env.from_
     assert env.date is not None
@@ -285,3 +288,60 @@ def test_move_tools_report_unreadable_messages_by_type() -> None:
     assert result["success"] is False
     assert result["error_type"] == "message_unreadable"
     assert result["unreadable"] == [{"uid": 5, "reason": REASON_UNREADABLE}]
+
+
+def test_unreadable_error_routes_like_an_imap_error() -> None:
+    """Handlers that fall back, skip a folder or degrade on IMAPClientError
+    must keep doing so for a message the server cannot describe."""
+    exc = MailMessageUnreadableError("x", [])
+    assert isinstance(exc, IMAPClientError)
+    assert isinstance(exc, MailMessageReadIncompleteError)
+
+
+def test_several_bad_messages_in_one_batch() -> None:
+    issues: list[FetchIssue] = []
+    got = fetch_tolerant(
+        FakeClient(bad={2, 5, 6}), list(range(1, 9)), ["ENVELOPE", "FLAGS"],
+        issues=issues,
+    )
+    assert sorted(got) == list(range(1, 9))
+    assert sorted(i.uid for i in issues) == [2, 5, 6]
+    assert all(i.reason == REASON_REBUILT for i in issues)
+
+
+def test_rebuilt_envelope_but_another_item_bad_is_unreadable() -> None:
+    class AlsoBadSize(FakeClient):
+        def fetch(self, uids, items):  # type: ignore[override]
+            names = [i if isinstance(i, str) else i.decode() for i in items]
+            if 3 in uids and "RFC822.SIZE" in names:
+                self.calls.append((list(uids), list(items)))
+                raise ProtocolError("bad size too")
+            return super().fetch(uids, items)
+
+    issues: list[FetchIssue] = []
+    got = fetch_tolerant(
+        AlsoBadSize(bad={3}), [1, 2, 3], ["ENVELOPE", "RFC822.SIZE"],
+        issues=issues, skip_unreadable=True,
+    )
+    assert sorted(got) == [1, 2]
+    assert [(i.uid, i.reason) for i in issues] == [(3, REASON_UNREADABLE)]
+    assert "header fallback" in issues[0].detail or "bad size" in issues[0].detail
+
+
+def test_many_bad_replies_give_up_with_the_original_error() -> None:
+    bad = set(range(1, SINGLE_FALLBACK_LIMIT + 3))
+    client = FakeClient(bad=bad, headers_bad=True)
+    with pytest.raises(ProtocolError):
+        fetch_tolerant(client, sorted(bad), ["ENVELOPE"], skip_unreadable=True)
+    # Bounded: not every message is worked through on its own.
+    singles = [c for c in client.calls if len(c[0]) == 1]
+    assert len(singles) <= SINGLE_FALLBACK_LIMIT * 3 + 1
+
+
+def test_range_strings_in_a_list_reraise_the_original_error() -> None:
+    class Bad:
+        def fetch(self, uids, items):
+            raise ProtocolError("bad")
+
+    with pytest.raises(ProtocolError):
+        fetch_tolerant(Bad(), ["1:5"], ["ENVELOPE"])

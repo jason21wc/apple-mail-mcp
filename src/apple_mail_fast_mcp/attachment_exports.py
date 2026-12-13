@@ -55,7 +55,7 @@ from imapclient.exceptions import IMAPClientAbortError
 
 from . import date_windows
 from .draft_builder import extract_attachment_payloads
-from .exceptions import MailError
+from .exceptions import MailError, MailMessageUnreadableError
 from .imap_connector import (
     _decode,
     _decode_mime_header,
@@ -1872,17 +1872,29 @@ def _run(
                 took = clock() - began
                 progress.slowest = max(progress.slowest, took)
                 entry.batch_size = _next_size(entry.batch_size, took)
-    except MailError:
-        raise
+    except MailError as exc:
+        # A message the server cannot describe goes the way of any other
+        # failed fetch: smaller batches, then an error row after a few
+        # tries, so one message cannot stop the export for good.
+        if not isinstance(exc, MailMessageUnreadableError):
+            raise
+        _fetch_failed(entry, in_flight, progress, exc)
     except Exception as exc:  # noqa: BLE001 - reported to the caller
-        progress.error = str(exc) or type(exc).__name__
-        progress.timed_out = _is_timeout(exc)
-        # Smaller next time, whatever went wrong: that is also what narrows
-        # a failure down to the one message causing it.
-        entry.batch_size = max(1, entry.batch_size // 2)
-        if len(in_flight) == 1:
-            _note_fetch_failure(entry, in_flight[0], progress)
+        _fetch_failed(entry, in_flight, progress, exc)
     return progress
+
+
+def _fetch_failed(
+    entry: ExportEntry, in_flight: list[int], progress: _Progress, exc: BaseException
+) -> None:
+    """Record a failed batch and narrow the next one down to the culprit."""
+    progress.error = str(exc) or type(exc).__name__
+    progress.timed_out = _is_timeout(exc)
+    # Smaller next time, whatever went wrong: that is also what narrows a
+    # failure down to the one message causing it.
+    entry.batch_size = max(1, entry.batch_size // 2)
+    if len(in_flight) == 1:
+        _note_fetch_failure(entry, in_flight[0], progress)
 
 
 def _run_listing(

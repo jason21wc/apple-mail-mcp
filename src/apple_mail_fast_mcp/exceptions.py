@@ -2,6 +2,8 @@
 Custom exceptions for Apple Mail MCP operations.
 """
 
+from imapclient.exceptions import IMAPClientError
+
 
 class MailError(Exception):
     """Base exception for Mail operations."""
@@ -122,7 +124,7 @@ class MailMessageReadIncompleteError(MailError):
     """
 
 
-class MailMessageUnreadableError(MailMessageReadIncompleteError):
+class MailMessageUnreadableError(MailMessageReadIncompleteError, IMAPClientError):
     """The server's FETCH reply for one or more messages could not be parsed,
     even one message at a time and with ENVELOPE rebuilt from headers.
 
@@ -130,6 +132,11 @@ class MailMessageUnreadableError(MailMessageReadIncompleteError):
     is healthy, so it must not open the account's IMAP breaker. ``issues``
     holds one dict per message (``uid``, ``reason``, ``detail`` and, when the
     server would give it, ``message_id``).
+
+    It is also an ``IMAPClientError``, which is what imapclient's own
+    ``ProtocolError`` was before this wrapper existed: every handler that
+    falls back to AppleScript, skips a folder, or degrades a thread lookup on
+    an IMAP error keeps doing so.
     """
 
     def __init__(self, message: str, issues: list[dict[str, object]]) -> None:

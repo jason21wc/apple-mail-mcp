@@ -1373,17 +1373,26 @@ class TestAppleMailConnector:
         self, connector: AppleMailConnector
     ) -> None:
         """A server reply for one message that breaks IMAP syntax is not a
-        connection failure; the account stays open for IMAP."""
-        from imapclient.exceptions import ProtocolError
-
+        connection failure; the account stays open for IMAP, and the call
+        still falls back to AppleScript, which reads the message."""
         from apple_mail_fast_mcp.exceptions import MailMessageUnreadableError
+        from apple_mail_fast_mcp.mail_connector import _IMAP_FALLBACK_EXCS
 
-        connector._log_imap_fallback("iCloud", ProtocolError("bad reply"))
-        connector._log_imap_fallback(
-            "iCloud", MailMessageUnreadableError("uid 5 unreadable", [{"uid": 5}])
-        )
+        exc = MailMessageUnreadableError("uid 5 unreadable", [{"uid": 5}])
+        assert isinstance(exc, _IMAP_FALLBACK_EXCS)
+        connector._log_imap_fallback("iCloud", exc)
         assert "iCloud" not in connector._imap_failure_until
         assert connector._imap_breaker_open("iCloud") is False
+
+    def test_breaker_opens_for_a_protocol_error_that_is_not_one_message(
+        self, connector: AppleMailConnector
+    ) -> None:
+        """A ProtocolError that escapes fetch_tolerant came from SELECT,
+        SEARCH or a reply bad for many messages: keep the cooldown."""
+        from imapclient.exceptions import ProtocolError
+
+        connector._log_imap_fallback("iCloud", ProtocolError("bad SEARCH reply"))
+        assert connector._imap_breaker_open("iCloud") is True
 
     def test_breaker_still_opens_for_connection_failure(
         self, connector: AppleMailConnector
