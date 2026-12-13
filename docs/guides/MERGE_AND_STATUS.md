@@ -16,6 +16,15 @@ for merging and tagging; retain the contributor and milestone reporting below.
    ```bash
    gh pr checks <number> --watch
    ```
+   Merge only when the PR shows the `Tests` workflow's jobs (`unit-tests`,
+   `unit-tests-macos`, `test-summary`) completed and passing. **No checks reported
+   is a stop, not a pass:** investigate before merging. A third-party check such
+   as Vercel does not count. GitHub can pause Actions on a fork ("Workflows are
+   not currently being run on this fork..."); the notice appears only on the
+   repository's Actions page, while the API still reports Actions enabled and the
+   workflows active. Close/reopen, empty commits, and re-runs start nothing until
+   a maintainer re-enables workflows on that page. Once they are re-enabled,
+   close and reopen the PR to start its checks.
 
 3. **Squash merge** the PR and delete the branch:
    ```bash
