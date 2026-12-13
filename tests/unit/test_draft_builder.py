@@ -729,3 +729,85 @@ def test_message_id_domain_falls_back_when_sender_has_no_domain():
         body="body",
     )
     assert msgid.endswith("@localhost>")
+
+
+# --- Mail.app draft markers -------------------------------------------------
+# A draft the connector saves over IMAP must look like one Mail.app saved:
+# a live iCloud test (2026-12-10) left a connector draft in Drafts after a
+# back-to-back send from Mac Mail, while a Mail-saved draft sent in the same
+# pair was retired. Mail's drafts carry these two headers; ours did not.
+
+_UUID_RE = r"[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}"
+
+
+def _built():
+    return build_draft_mime(
+        sender="me@example.com", to=["you@example.com"], subject="Hi", body="Body line."
+    )
+
+
+def test_mail_draft_markers_add_uuid_and_draft_type_headers():
+    import re
+
+    from apple_mail_fast_mcp.draft_builder import with_mail_draft_markers
+
+    _msgid, raw = _built()
+    marked = with_mail_draft_markers(raw)
+    parsed = email.message_from_bytes(marked, policy=policy.default)
+    assert parsed.get_all("X-Uniform-Type-Identifier") == ["com.apple.mail-draft"]
+    uuids = parsed.get_all("X-Universally-Unique-Identifier")
+    assert uuids is not None and len(uuids) == 1
+    assert re.fullmatch(_UUID_RE, str(uuids[0]))
+    # The original message is untouched: same headers and body after the markers.
+    assert marked.endswith(raw)
+    assert parsed.get_content().strip() == "Body line."
+
+
+def test_mail_draft_markers_get_a_new_uuid_each_time():
+    from apple_mail_fast_mcp.draft_builder import with_mail_draft_markers
+
+    _msgid, raw = _built()
+    first = email.message_from_bytes(with_mail_draft_markers(raw), policy=policy.default)
+    second = email.message_from_bytes(with_mail_draft_markers(raw), policy=policy.default)
+    assert first["X-Universally-Unique-Identifier"] != second["X-Universally-Unique-Identifier"]
+
+
+def test_mail_draft_markers_are_not_duplicated():
+    """A draft that already carries Mail's markers (one Mail saved) keeps
+    its own values; matching is case-insensitive."""
+    from apple_mail_fast_mcp.draft_builder import with_mail_draft_markers
+
+    raw = (
+        b"x-universally-unique-identifier: 11111111-2222-3333-4444-555555555555\r\n"
+        b"X-Uniform-Type-Identifier: com.apple.mail-draft\r\n"
+        b"Subject: Hi\r\n\r\nBody\r\n"
+    )
+    assert with_mail_draft_markers(raw) == raw
+
+
+def test_mail_draft_markers_only_look_at_the_header_block():
+    """The same words in the body must not count as the header being there."""
+    from apple_mail_fast_mcp.draft_builder import with_mail_draft_markers
+
+    raw = b"Subject: Hi\n\nX-Universally-Unique-Identifier: not-a-header\n"
+    parsed = email.message_from_bytes(with_mail_draft_markers(raw), policy=policy.default)
+    assert parsed.get_all("X-Uniform-Type-Identifier") == ["com.apple.mail-draft"]
+    assert len(parsed.get_all("X-Universally-Unique-Identifier")) == 1
+
+
+def test_mail_draft_markers_keep_crlf_line_endings():
+    from apple_mail_fast_mcp.draft_builder import with_mail_draft_markers
+
+    raw = b"Subject: Hi\r\nTo: a@b.c\r\n\r\nBody\r\n"
+    marked = with_mail_draft_markers(raw)
+    head = marked[: len(marked) - len(raw)]
+    assert head.count(b"\r\n") == 2 and b"\n" not in head.replace(b"\r\n", b"")
+
+
+def test_built_message_has_no_mail_draft_markers():
+    """build_draft_mime also builds messages sent over SMTP (#322); the
+    draft-only markers are added when saving, never by the builder."""
+    _msgid, raw = _built()
+    parsed = email.message_from_bytes(raw, policy=policy.default)
+    assert parsed["X-Uniform-Type-Identifier"] is None
+    assert parsed["X-Universally-Unique-Identifier"] is None

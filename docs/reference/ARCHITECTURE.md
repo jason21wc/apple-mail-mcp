@@ -51,6 +51,9 @@ Compose/save (`create_draft`) can use IMAP APPEND of MIME built by `draft_builde
 `send_now=true` can use `smtp_sender.py`. These paths avoid Mail.app's quoted-body
 formatting behavior and depend on credentials plus account/seed information. When
 unavailable, eligible calls fall back to AppleScript. See `create_draft` in the connector.
+A draft saved over IMAP is marked as Mail.app marks its own (read, with Mail's
+`X-Universally-Unique-Identifier` and `X-Uniform-Type-Identifier` draft headers), so
+Mail retires it when it is sent; messages sent over SMTP do not carry these headers.
 
 ## Dual-emit message-ID model (#148)
 
