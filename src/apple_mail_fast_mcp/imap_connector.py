@@ -26,7 +26,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date as _date
@@ -53,6 +53,7 @@ from .exceptions import (
     MailMessageReadIncompleteError,
     MailMoveIncompleteError,
 )
+from .imap_fetch import FetchIssue, describe_unreadable, fetch_tolerant
 from .utils import parse_rfc822_ids
 
 logger = logging.getLogger(__name__)
@@ -1010,6 +1011,7 @@ class ImapConnector:
         include_attachments: bool = False,
         body_contains: str | None = None,
         text_contains: str | None = None,
+        on_warning: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
         # Validate and translate filters before opening a connection so that
         # invalid input fails fast without the TCP-connect + LOGIN round trip.
@@ -1068,6 +1070,8 @@ class ImapConnector:
                 has_attachment=has_attachment,
                 include_attachments=include_attachments,
                 limit=limit if post_filter else None,
+                on_warning=on_warning,
+                mailbox=mailbox,
             )
 
     def _collect_search_rows(
@@ -1079,6 +1083,8 @@ class ImapConnector:
         has_attachment: bool | None,
         include_attachments: bool,
         limit: int | None,
+        on_warning: Callable[[str], None] | None = None,
+        mailbox: str = "",
     ) -> list[dict[str, Any]]:
         """FETCH candidate UIDs and build result rows, newest first.
 
@@ -1092,37 +1098,70 @@ class ImapConnector:
         """
         chunk_size = _FILTER_FETCH_CHUNK if limit is not None else len(uids)
         newest_first: list[dict[str, Any]] = []
+        issues: list[FetchIssue] = []
         for end in range(len(uids), 0, -chunk_size):
             chunk = uids[max(0, end - chunk_size) : end]
-            fetched = client.fetch(chunk, fetch_keys)
-            for uid in reversed(chunk):
-                entry = fetched.get(uid)
-                # A message can vanish between SEARCH and FETCH (expunged or
-                # moved by a concurrent change — another client, a rule, or
-                # our own move/delete on this mailbox). The server then omits
-                # ENVELOPE for that UID. Skip it rather than crashing the
-                # whole search. (#314)
-                if entry is None or b"ENVELOPE" not in entry:
-                    continue
-                if has_attachment is not None:
-                    has = _bodystructure_has_attachment(
-                        entry.get(b"BODYSTRUCTURE")
-                    )
-                    if has_attachment is True and not has:
-                        continue
-                    if has_attachment is False and has:
-                        continue
-                row = _envelope_to_dict(
-                    entry[b"ENVELOPE"], tuple(entry.get(b"FLAGS", ()))
-                )
-                if include_attachments:
-                    row["attachments"] = _bodystructure_extract_attachments(
-                        entry.get(b"BODYSTRUCTURE")
-                    )
-                newest_first.append(row)
-                if limit is not None and len(newest_first) >= limit:
-                    return list(reversed(newest_first))
+            # A message whose reply cannot be read is left out and named in
+            # a warning, not hidden: it exists but was not checked.
+            fetched = fetch_tolerant(
+                client, chunk, fetch_keys, issues=issues, skip_unreadable=True
+            )
+            if self._rows_from_fetch(
+                chunk, fetched, newest_first,
+                has_attachment=has_attachment,
+                include_attachments=include_attachments,
+                limit=limit,
+            ):
+                break
+        unreadable = [issue for issue in issues if not issue.included]
+        if unreadable and on_warning is not None:
+            where = f" from {mailbox!r}" if mailbox else ""
+            on_warning(
+                f"{describe_unreadable(unreadable)} Left out of these "
+                f"results{where}."
+            )
         return list(reversed(newest_first))
+
+    @staticmethod
+    def _rows_from_fetch(
+        chunk: list[int],
+        fetched: Any,
+        newest_first: list[dict[str, Any]],
+        *,
+        has_attachment: bool | None,
+        include_attachments: bool,
+        limit: int | None,
+    ) -> bool:
+        """Append rows for one fetched chunk, newest first; True once
+        ``limit`` rows are collected."""
+        for uid in reversed(chunk):
+            entry = fetched.get(uid)
+            # A message can vanish between SEARCH and FETCH (expunged or
+            # moved by a concurrent change — another client, a rule, or
+            # our own move/delete on this mailbox). The server then omits
+            # ENVELOPE for that UID. Skip it rather than crashing the
+            # whole search. (#314)
+            if entry is None or b"ENVELOPE" not in entry:
+                continue
+            if has_attachment is not None:
+                has = _bodystructure_has_attachment(
+                    entry.get(b"BODYSTRUCTURE")
+                )
+                if has_attachment is True and not has:
+                    continue
+                if has_attachment is False and has:
+                    continue
+            row = _envelope_to_dict(
+                entry[b"ENVELOPE"], tuple(entry.get(b"FLAGS", ()))
+            )
+            if include_attachments:
+                row["attachments"] = _bodystructure_extract_attachments(
+                    entry.get(b"BODYSTRUCTURE")
+                )
+            newest_first.append(row)
+            if limit is not None and len(newest_first) >= limit:
+                return True
+        return False
 
     def get_message(
         self,
@@ -1215,7 +1254,7 @@ class ImapConnector:
                     f"{mailbox!r} on {self._host}."
                 )
 
-            fetched = client.fetch(uids[:1], fetch_keys)
+            fetched = fetch_tolerant(client, uids[:1], fetch_keys)
             entry = fetched.get(uids[0])
             # The message matched SEARCH but vanished before FETCH (expunged
             # or moved by a concurrent change) — treat as not-found rather
@@ -1268,7 +1307,7 @@ class ImapConnector:
                     f"Message-ID {message_id!r} not found in mailbox "
                     f"{mailbox!r} on {self._host}."
                 )
-            fetched = client.fetch(uids[:1], [b"BODY[]"])
+            fetched = fetch_tolerant(client, uids[:1], [b"BODY[]"])
             entry = next(iter(fetched.values()))
             raw = entry.get(b"BODY[]") or b""
             if not raw:
@@ -1329,7 +1368,7 @@ class ImapConnector:
                     f"{mailbox!r} on {self._host}."
                 )
 
-            fetched = client.fetch(uids[:1], [b"BODYSTRUCTURE"])
+            fetched = fetch_tolerant(client, uids[:1], [b"BODYSTRUCTURE"])
             entry = next(iter(fetched.values()))
             return _bodystructure_extract_attachments(
                 entry.get(b"BODYSTRUCTURE")
@@ -1386,7 +1425,7 @@ class ImapConnector:
                 if not uids:
                     continue
                 try:
-                    fetched = client.fetch([uids[0]], [b"INTERNALDATE"])
+                    fetched = fetch_tolerant(client, [uids[0]], [b"INTERNALDATE"])
                 except IMAPClientError:
                     if mailbox is not None:
                         raise
@@ -1462,7 +1501,7 @@ class ImapConnector:
                 if not uids:
                     continue
                 try:
-                    fetched = client.fetch(
+                    fetched = fetch_tolerant(client,
                         [uids[0]],
                         [
                             b"ENVELOPE",
@@ -1810,7 +1849,7 @@ class ImapConnector:
             hits = client.search(["UNDELETED", _or_message_id_criteria(chunk)])
             if not hits:
                 continue
-            for data in client.fetch(hits, ["ENVELOPE"]).values():
+            for data in fetch_tolerant(client, hits, ["ENVELOPE"]).values():
                 envelope = data.get(b"ENVELOPE") if isinstance(data, dict) else None
                 raw = getattr(envelope, "message_id", None)
                 if isinstance(raw, bytes):
@@ -1948,7 +1987,7 @@ class ImapConnector:
             uids = client.search(["HEADER", "Message-ID", bracketed])
             if len(uids) != 1:
                 raise MailMessageNotFoundError("Draft lookup did not identify exactly one message")
-            fetched = client.fetch(uids, [b"BODY.PEEK[]"])
+            fetched = fetch_tolerant(client, uids, [b"BODY.PEEK[]"])
             raw = bytes(fetched.get(uids[0], {}).get(b"BODY[]") or b"")
             headers = message_from_bytes(raw, policy=policy.default).get_all("Message-ID", [])
             if len(headers) != 1 or str(headers[0]).strip() != bracketed:
@@ -2303,7 +2342,7 @@ class ImapConnector:
         fetched: dict[int, dict[bytes, Any]],
         collected: dict[str, dict[str, Any]],
     ) -> None:
-        """Merge a ``client.fetch([ENVELOPE, FLAGS])`` response into the
+        """Merge a ``fetch_tolerant(client, [ENVELOPE, FLAGS])`` response into the
         cross-mailbox ``collected`` dict keyed by stripped
         rfc_message_id. Skips entries with no envelope or no
         message_id; first occurrence per id wins (dedup across
@@ -2356,7 +2395,7 @@ class ImapConnector:
             return None
 
         try:
-            thrid_fetch = client.fetch(anchor_uids[:1], [b"X-GM-THRID"])
+            thrid_fetch = fetch_tolerant(client, anchor_uids[:1], [b"X-GM-THRID"])
         except IMAPClientError:
             return None
         thrid_entry: dict[bytes, Any] = next(iter(thrid_fetch.values()), {})
@@ -2371,7 +2410,7 @@ class ImapConnector:
         if not thread_uids:
             return None
 
-        fetched = client.fetch(thread_uids, [b"ENVELOPE", b"FLAGS"])
+        fetched = fetch_tolerant(client, thread_uids, [b"ENVELOPE", b"FLAGS"])
 
         collected: dict[str, dict[str, Any]] = {}
         for fetch_entry in fetched.values():
@@ -2431,7 +2470,7 @@ class ImapConnector:
 
         # Step 2: get the anchor's X-GM-THRID.
         try:
-            thrid_fetch = client.fetch([anchor_uid], [b"X-GM-THRID"])
+            thrid_fetch = fetch_tolerant(client, [anchor_uid], [b"X-GM-THRID"])
         except IMAPClientError:
             return None
         thrid_entry: dict[bytes, Any] = next(iter(thrid_fetch.values()), {})
@@ -2470,7 +2509,7 @@ class ImapConnector:
             if not uids:
                 continue
             try:
-                fetched = client.fetch(uids, [b"ENVELOPE", b"FLAGS"])
+                fetched = fetch_tolerant(client, uids, [b"ENVELOPE", b"FLAGS"])
             except IMAPClientError:
                 continue
             self._merge_envelope_fetch_into(fetched, collected)
@@ -2591,7 +2630,7 @@ class ImapConnector:
             if not cluster_uids:
                 continue
             try:
-                fetched = client.fetch(
+                fetched = fetch_tolerant(client,
                     sorted(cluster_uids), [b"ENVELOPE", b"FLAGS"]
                 )
             except IMAPClientError:
@@ -2675,7 +2714,7 @@ class ImapConnector:
             if not uids_found:
                 continue
 
-            fetched = client.fetch(
+            fetched = fetch_tolerant(client,
                 list(uids_found), [b"ENVELOPE", b"FLAGS"]
             )
             for fetch_entry in fetched.values():

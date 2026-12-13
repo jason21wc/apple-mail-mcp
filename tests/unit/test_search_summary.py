@@ -348,3 +348,48 @@ class TestSummarize:
     def test_control_characters_in_the_mailbox_name_are_rejected(self) -> None:
         with pytest.raises(ValueError, match="control character"):
             _summarize(_client(_reports(4)), mailbox="In\r\nbox")
+
+
+class TestUnreadableReply:
+    """One message the server answers unparseably must not sink the count."""
+
+    @staticmethod
+    def _client_with_bad(bad: int, *, headers_readable: bool) -> MagicMock:
+        from imapclient.exceptions import ProtocolError
+
+        client = _client(_reports(8))
+        good_fetch = client.fetch.side_effect
+
+        def fetch(chunk: list[int], parts: list[Any]) -> dict[int, dict[bytes, Any]]:
+            names = [p if isinstance(p, str) else p.decode() for p in parts]
+            if bad in chunk and "ENVELOPE" in names:
+                raise ProtocolError("unescaped quote in ENVELOPE")
+            if bad in chunk and any(n.startswith("BODY.PEEK[HEADER") for n in names):
+                if not headers_readable:
+                    raise ProtocolError("still unreadable")
+                return {bad: {
+                    b"BODY[HEADER.FIELDS (X)]": (
+                        b"From: lp@denbt1.marriott.com\r\n"
+                        b"Subject: Credit Card Activity 02May26 from denbt1.marriott.com\r\n"
+                        b"Message-ID: <bad@x>\r\n\r\n"
+                    ),
+                }}
+            if bad in chunk:
+                row = _reports(8)[bad]
+                return {bad: {b"INTERNALDATE": row["received"], b"FLAGS": ()}}
+            return good_fetch(chunk, parts)
+
+        client.fetch.side_effect = fetch
+        return client
+
+    def test_unreadable_message_is_named_and_the_rest_counted(self) -> None:
+        summary = _summarize(self._client_with_bad(3, headers_readable=False))
+        assert summary["scanned"] == 7
+        assert [u["uid"] for u in summary["unreadable"]] == [3]
+        assert summary["window_fully_covered"] is False
+
+    def test_rebuilt_envelope_is_counted_like_any_other(self) -> None:
+        summary = _summarize(self._client_with_bad(3, headers_readable=True))
+        assert summary["scanned"] == 8
+        assert "unreadable" not in summary
+        assert summary["window_fully_covered"] is True

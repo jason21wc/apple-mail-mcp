@@ -40,6 +40,14 @@ not-found result. Eligible failures are handled by the
 `_IMAP_FALLBACK_EXCS` set and a **per-account circuit breaker** (`_imap_breaker_*`, ~30 s cooldown,
 #118) so a flaky account doesn't pay the connect/login cost on every call.
 
+Every IMAP FETCH goes through `imap_fetch.fetch_tolerant` (fork-local). imapclient parses a whole
+FETCH reply at once, so one message whose reply breaks IMAP syntax would fail the batch. The helper
+halves the batch until the bad message is alone, rebuilds an unreadable ENVELOPE from the header
+fields, and otherwise raises `MailMessageUnreadableError` (a `MailMessageReadIncompleteError`)
+naming the message. Read-only reporting paths pass `skip_unreadable=True` and report it instead;
+other paths must not, because their callers read a message missing from a reply as absent. Parse
+failures (`ProtocolError`, `MailMessageReadIncompleteError`) do not open the circuit breaker.
+
 IMAP connections are created per call by default; an opt-in **connection pool** (`APPLE_MAIL_MCP_IMAP_POOL=1`,
 #75) amortizes the ~400 ms TCP+TLS+LOGIN across calls.
 

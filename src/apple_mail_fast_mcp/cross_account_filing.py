@@ -46,6 +46,7 @@ from .exceptions import (
     MailMailboxNotFoundError,
 )
 from .imap_connector import ImapConnector, _bracket_message_id, _reject_control_chars
+from .imap_fetch import fetch_tolerant
 from .mail_connector import (
     _IMAP_FALLBACK_EXCS,
     _MAILBOX_RESOLVER_HANDLERS,
@@ -314,7 +315,7 @@ def _present(connector: Any, mailbox: str, rfc_id: str) -> bool:
         hits = client.search(["UNDELETED", "HEADER", "Message-ID", bare])
         if not hits:
             return False
-        for data in client.fetch(hits, [b"ENVELOPE"]).values():
+        for data in fetch_tolerant(client, hits, [b"ENVELOPE"]).values():
             raw = getattr(data.get(b"ENVELOPE"), "message_id", None)
             # Exact: only the server's own search ignores case.
             if isinstance(raw, bytes) and (
@@ -449,7 +450,7 @@ def _release_original(
                     "The original was left in place: Gmail's All Mail folder is "
                     "not shown over IMAP, so the label cannot be removed safely."
                 )
-            fetched = client.fetch(in_folder, [b"X-GM-MSGID"])
+            fetched = fetch_tolerant(client, in_folder, [b"X-GM-MSGID"])
             gmail_id = (fetched.get(in_folder[0]) or {}).get(b"X-GM-MSGID")
             if not isinstance(gmail_id, int):
                 return _LEFT, (

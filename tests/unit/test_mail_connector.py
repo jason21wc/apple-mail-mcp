@@ -1369,6 +1369,30 @@ class TestAppleMailConnector:
         assert "iCloud" not in connector._imap_failure_until
         assert connector._imap_breaker_open("iCloud") is False
 
+    def test_breaker_does_not_open_for_unparseable_message_reply(
+        self, connector: AppleMailConnector
+    ) -> None:
+        """A server reply for one message that breaks IMAP syntax is not a
+        connection failure; the account stays open for IMAP."""
+        from imapclient.exceptions import ProtocolError
+
+        from apple_mail_fast_mcp.exceptions import MailMessageUnreadableError
+
+        connector._log_imap_fallback("iCloud", ProtocolError("bad reply"))
+        connector._log_imap_fallback(
+            "iCloud", MailMessageUnreadableError("uid 5 unreadable", [{"uid": 5}])
+        )
+        assert "iCloud" not in connector._imap_failure_until
+        assert connector._imap_breaker_open("iCloud") is False
+
+    def test_breaker_still_opens_for_connection_failure(
+        self, connector: AppleMailConnector
+    ) -> None:
+        from imapclient.exceptions import IMAPClientAbortError
+
+        connector._log_imap_fallback("iCloud", IMAPClientAbortError("socket closed"))
+        assert connector._imap_breaker_open("iCloud") is True
+
     def test_breaker_resets_after_ttl(
         self, connector: AppleMailConnector,
         monkeypatch: pytest.MonkeyPatch,
@@ -1580,6 +1604,7 @@ class TestAppleMailConnector:
             limit=5,
             body_contains=None,
             text_contains=None,
+            on_warning=None,
         )
         assert result == [{"id": "1", "subject": "S"}]
 
@@ -3393,6 +3418,7 @@ class TestAppleMailConnector:
             False,  # include_attachments
             None,  # body_contains
             None,  # text_contains
+            on_warning=None,
         )
 
     @patch.object(AppleMailConnector, "_search_messages_applescript")

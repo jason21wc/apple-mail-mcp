@@ -33,6 +33,8 @@ from typing import Any
 
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 
+from .imap_fetch import fetch_tolerant
+
 logger = logging.getLogger(__name__)
 
 INTERNALDATE_CHUNK = 1000
@@ -133,7 +135,11 @@ def read_day_counts(
         chunk = uids[start:start + INTERNALDATE_CHUNK]
         try:
             with _read_timeout(client, left), server_times(client):
-                fetched = client.fetch(chunk, ["INTERNALDATE"])
+                # An unreadable reply leaves that message uncounted; the
+                # dated-share guard already treats an undercount as unsure.
+                fetched = fetch_tolerant(
+                    client, chunk, ["INTERNALDATE"], skip_unreadable=True
+                )
         except IMAPClientAbortError:
             raise
         except IMAPClientError as exc:

@@ -64,6 +64,7 @@ from imapclient.exceptions import IMAPClientError
 from .attachment_exports import _csv_uncell, _envelope_fields, _reading
 from .exceptions import MailMailboxNotFoundError
 from .imap_connector import _reject_control_chars
+from .imap_fetch import fetch_tolerant
 from .query_moves import (
     CommitInProgressError,
     PreviewNotFoundError,
@@ -729,7 +730,7 @@ def _read_gmail(client: Any, work: _Work, live_validity: int, label: str,
             for row in current[start:]:
                 work.status[row.line] = _NOT_REACHED
             return
-        fetched = client.fetch(
+        fetched = fetch_tolerant(client,
             [r.uid for r in chunk],
             ["ENVELOPE", "RFC822.SIZE", "BODYSTRUCTURE", "X-GM-LABELS",
              "X-GM-THRID", "X-GM-MSGID"],
@@ -902,8 +903,8 @@ def _read_and_compare(
     """Fetch the parts that differ from both sides. None: one did not come."""
     pairs = [(a, b) for a, b in zip(*bodies, strict=True) if a != b]
     wanted = [f"BODY.PEEK[{a.section}]" for a, _b in pairs]
-    mine = gmail_client.fetch([row.uid], wanted).get(row.uid) or {}
-    yours = client.fetch([row.copy_uid], wanted).get(row.copy_uid) or {}
+    mine = fetch_tolerant(gmail_client, [row.uid], wanted).get(row.uid) or {}
+    yours = fetch_tolerant(client, [row.copy_uid], wanted).get(row.copy_uid) or {}
     answers = [f"BODY[{a.section}]".encode() for a, _b in pairs]
     if any(mine.get(n) is None or yours.get(n) is None for n in answers):
         return None
@@ -1061,7 +1062,7 @@ def _read_copy_mailbox(
         _settle(work, [r for r in chunk if r.copy_uidvalidity != validity], "copy_missing")
         if not current:
             continue
-        fetched = client.fetch(
+        fetched = fetch_tolerant(client,
             [r.copy_uid for r in current],
             ["ENVELOPE", "RFC822.SIZE", "FLAGS", "BODYSTRUCTURE"],
         )
@@ -1185,7 +1186,7 @@ def _thread_verdicts(
     members: dict[int, set[int]] = {}
     for start in range(0, len(uids), FETCH_CHUNK * 5):
         chunk = uids[start:start + FETCH_CHUNK * 5]
-        fetched = client.fetch(chunk, ["X-GM-THRID", "X-GM-MSGID"])
+        fetched = fetch_tolerant(client, chunk, ["X-GM-THRID", "X-GM-MSGID"])
         for uid in chunk:
             data = fetched.get(uid) or {}
             thread, gm_id = data.get(b"X-GM-THRID"), data.get(b"X-GM-MSGID")
@@ -1439,7 +1440,7 @@ def _label_chunks(
         # Silent, then read back: the plain form can raise on the server's
         # answer after the label is already on.
         client.add_gmail_labels(chunk, [entry.label], silent=True)
-        shown = client.fetch(chunk, ["X-GM-LABELS"])
+        shown = fetch_tolerant(client, chunk, ["X-GM-LABELS"])
         labelled = [u for u in chunk if u in shown and _has_label(shown[u], entry.label)]
         gone = [u for u in chunk if u not in shown]
         refused = len(chunk) - len(labelled) - len(gone)

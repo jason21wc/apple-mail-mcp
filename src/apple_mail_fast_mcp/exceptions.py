@@ -122,6 +122,21 @@ class MailMessageReadIncompleteError(MailError):
     """
 
 
+class MailMessageUnreadableError(MailMessageReadIncompleteError):
+    """The server's FETCH reply for one or more messages could not be parsed,
+    even one message at a time and with ENVELOPE rebuilt from headers.
+
+    The messages exist; this is not evidence of absence, and the connection
+    is healthy, so it must not open the account's IMAP breaker. ``issues``
+    holds one dict per message (``uid``, ``reason``, ``detail`` and, when the
+    server would give it, ``message_id``).
+    """
+
+    def __init__(self, message: str, issues: list[dict[str, object]]) -> None:
+        super().__init__(message)
+        self.issues = issues
+
+
 class MailAnchorProbeIncompleteError(MailError):
     """One or more folder probes failed while resolving an anchor, so absence
     was not established for THAT ACCOUNT.

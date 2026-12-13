@@ -70,7 +70,7 @@ When the call commits to the AppleScript path **and** a body/text filter is set,
 
 **Warnings field:**
 
-`search_messages` responses may include an optional `warnings: list[str]` field that surfaces proactive cost concerns before slow paths run. The field is **omitted** when there are no warnings (don't pollute the cheap-call default case). It fires for AppleScript-path body/text search, and when a `source` list has ids that could not be checked (see `unchecked` above); future detection conditions may extend the mechanism. Example:
+`search_messages` responses may include an optional `warnings: list[str]` field that surfaces proactive cost concerns before slow paths run. The field is **omitted** when there are no warnings (don't pollute the cheap-call default case). It fires for AppleScript-path body/text search, when a `source` list has ids that could not be checked (see `unchecked` above), and when the IMAP server's reply for a matching message could not be read at all, so it is left out of `messages` (the warning names its uid and Message-ID; see "Messages the server describes badly" under Error Handling); future detection conditions may extend the mechanism. Example:
 
 ```json
 {
@@ -323,7 +323,7 @@ full = get_messages(ids)
 
 Count what a mailbox holds, grouped, without returning the messages: message volume, read/unread/flagged counts, read ratio, and counts by sender address, sender domain, subject pattern or day. Use it instead of `search_messages` to see what a mailbox holds; it returns a handful of groups, not a row per message. Per-folder unread counts live on `list_mailboxes` and are not duplicated here.
 
-Counts cover at most `scan_limit` of the most recent matching messages. `window_fully_covered` is `false` when there were more (or the time budget ran out) — so the numbers are a recent sample, not a silent truncation.
+Counts cover at most `scan_limit` of the most recent matching messages. `window_fully_covered` is `false` when there were more (or the time budget ran out) — so the numbers are a recent sample, not a silent truncation. It is also `false` when the server's reply for some messages could not be read: those are listed in `unreadable` (`uid`, `reason`, `detail`, and `message_id` when known) and are not counted.
 
 **Two paths (fork-local extension):**
 
@@ -766,6 +766,9 @@ All tools return a consistent error format:
 - `permission_error`: Insufficient permissions
 - `cancelled`: User cancelled the operation
 - `unknown`: Unexpected error
+- `message_unreadable` (bulk IMAP tools: move, transfer, label, statistics, attachment export): the server's reply for a message could not be read even on its own. `unreadable` lists each one (`uid`, `reason`, `detail`, `message_id` when known). Nothing was changed for them, and they are not known to be absent.
+
+**Messages the server describes badly (fork-local).** A FETCH reply that breaks IMAP syntax for one message no longer fails every message in the batch. The batch is split until the bad message is on its own. If only its ENVELOPE is unreadable (iCloud sends an unescaped quote when a display name is an encoded word that holds a quoted string), the ENVELOPE is rebuilt from the message's header fields and the message is handled as normal. A message that still cannot be read is left out and named by the read-only tools (`search_messages` `warnings`, `get_statistics` and `preview_attachment_export` `unreadable`, `unreadable` manifest rows); everywhere else it stops the call with `message_unreadable`, because there a message missing from a reply would read as absent. Neither case opens the account's IMAP circuit breaker: the connection is healthy.
 
 ---
 
@@ -856,6 +859,7 @@ preview_attachment_export(
 - `preview_id` is `null` when there is nothing to export, and in two bounded cases:
   - `over_limit: true` (more than 2,000 messages): `suggested_windows` lists date ranges to preview one at a time, as for `preview_move_by_query`.
   - `over_budget: true`: the messages could not be read within about 20 seconds; narrow the date range.
+- `unreadable` (only when it happens): matches whose IMAP reply could not be read (`uid`, `reason`, `detail`, `message_id` when known). They stay in the export and are read again at commit; see "Messages the server describes badly" under Error Handling.
 
 **Error Types:**
 
@@ -923,7 +927,8 @@ Downloads the previewed messages a slice at a time and writes their attachments 
 ```
 
 - `outcome`: `"more"` (call again), `"complete"`, or `"failed"` (`error` says why; the batch in flight was not recorded and the next call fetches it again).
-- `listed`: rows written by a `manifest_only` preview. In that mode every other count is 0 apart from `missing`.
+- `listed`: rows written by a `manifest_only` preview. In that mode every other count is 0 apart from `missing` and `unreadable`.
+- `unreadable` (only when above 0, `manifest_only` listings): messages whose IMAP reply could not be read even one at a time. Each gets a manifest row with status `unreadable`; unlike `missing`, the message is still in the folder.
 - A message whose structure plainly shows nothing that could be saved (only text parts: no attachment, no named or inline-with-parameters part, no forwarded message) is recorded `no_matching_attachment` without being downloaded. Anything less clear is downloaded and settled from the real message, and so is every name filter.
 - `saved`, `renamed`, `overwritten`: files written. `identical_existing`: the same content was already there, so nothing was written.
 - `name_collisions`: a **different** file was already at that name and `if_exists` was `skip`. It was not written. Check this on every run; the manifest rows with status `name_collision` say which.

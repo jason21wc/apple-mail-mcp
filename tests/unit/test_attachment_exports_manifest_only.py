@@ -520,3 +520,45 @@ class TestNothingLeftInTheFolder:
         second.mkdir()
         with ax._directory_lock(first.resolve()), ax._directory_lock(second.resolve()):
             pass
+
+
+class TestUnreadableReply:
+    """A message the server answers unparseably is named, never 'missing'."""
+
+    @staticmethod
+    def _client(messages: dict[int, dict[str, Any]], bad: int) -> StrictClient:
+        from imapclient.exceptions import ProtocolError
+
+        class Garbled(StrictClient):
+            def fetch(self, uids, parts):  # type: ignore[override]
+                if bad in uids and (
+                    "ENVELOPE" in parts
+                    or any(str(p).startswith("b'BODY.PEEK[HEADER") for p in parts)
+                    or any(isinstance(p, bytes) and p.startswith(b"BODY.PEEK[HEADER")
+                           for p in parts)
+                ):
+                    self.fetches.append((list(uids), list(parts)))
+                    raise ProtocolError("unescaped quote in ENVELOPE")
+                return super().fetch(uids, parts)
+
+        return Garbled(messages)
+
+    def test_preview_names_it_and_keeps_it_a_match(self, tmp_path: Path) -> None:
+        conn = FakeConnector(self._client(_many(4), bad=3))
+        preview = _preview(
+            conn, ax.ExportStore(), tmp_path, naming=_plain(), manifest_only=True
+        )
+        assert preview["to_export"] == 4
+        assert [u["uid"] for u in preview["unreadable"]] == [3]
+
+    def test_listing_does_not_record_it_as_gone(self, tmp_path: Path) -> None:
+        conn = FakeConnector(self._client(_many(4), bad=3))
+        store = ax.ExportStore()
+        preview = _preview(conn, store, tmp_path, naming=_plain(), manifest_only=True)
+        out = _commit(conn, store, preview["preview_id"])
+        assert out["listed"] == 3
+        assert out["missing"] == 0
+        assert out["unreadable"] == 1
+        rows = {r["uid"]: r for r in _manifest(tmp_path)}
+        assert rows["3"]["status"] == "unreadable"
+        assert "still in the folder" in rows["3"]["note"]

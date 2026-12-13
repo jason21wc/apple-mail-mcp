@@ -60,6 +60,7 @@ from .imap_connector import (
     _reject_control_chars,
     _strip_brackets,
 )
+from .imap_fetch import fetch_tolerant
 from .label_lists import (
     MESSAGE_ID_LIMIT,
     ROW_CEILING,
@@ -477,7 +478,7 @@ def _read_source(
             if clock.spent():
                 unreached.extend(batch)
                 continue
-            fetched = src.fetch([row.uid for row in batch], _SOURCE_ITEMS)
+            fetched = fetch_tolerant(src, [row.uid for row in batch], _SOURCE_ITEMS)
             for row in batch:
                 data = fetched.get(row.uid)
                 reason = _source_reason(row, data)
@@ -496,7 +497,7 @@ def _held_sizes(dst: Any, message_ids: list[str]) -> dict[str, list[int]]:
         hits = dst.search(["UNDELETED", _or_message_id_criteria(chunk)])
         if not hits:
             continue
-        for data in dst.fetch(hits, ["ENVELOPE", "RFC822.SIZE"]).values():
+        for data in fetch_tolerant(dst, hits, ["ENVELOPE", "RFC822.SIZE"]).values():
             size = data.get(b"RFC822.SIZE")
             held.setdefault(_message_id(data).casefold(), []).append(
                 size if isinstance(size, int) else -1
@@ -724,12 +725,12 @@ def _same_bytes(dst: Any, uids: list[int], raw: bytes) -> tuple[int, bool] | Non
         return None
     longer = raw + _LINE_BREAK
     wanted = {len(raw): raw, len(longer): longer}
-    sizes = dst.fetch(uids, ["RFC822.SIZE"])
+    sizes = fetch_tolerant(dst, uids, ["RFC822.SIZE"])
     with_line_break: int | None = None
     for uid in uids:
         if (sizes.get(uid) or {}).get(b"RFC822.SIZE") not in (*wanted, None):
             continue
-        body = (dst.fetch([uid], ["BODY.PEEK[]"]).get(uid) or {}).get(_BODY)
+        body = (fetch_tolerant(dst, [uid], ["BODY.PEEK[]"]).get(uid) or {}).get(_BODY)
         if not isinstance(body, bytes):
             continue
         expected = wanted.get(len(body))
@@ -826,7 +827,7 @@ def _transfer(
             out["detail"] = detail
         return out
 
-    fetched = src.fetch([row.uid], ["BODY.PEEK[]", "INTERNALDATE"]).get(row.uid) or {}
+    fetched = fetch_tolerant(src, [row.uid], ["BODY.PEEK[]", "INTERNALDATE"]).get(row.uid) or {}
     raw = fetched.get(_BODY)
     if not isinstance(raw, bytes) or not raw:
         return done(SKIPPED, "The source did not give the message's content.")
@@ -881,7 +882,7 @@ def _still_good(
     found = qm._uidvalidity(src.select_folder(mailbox, readonly=True))
     if found != chunk[0].row.uidvalidity:
         return {item.row.uid: "stale" for item in chunk}
-    fetched = src.fetch([item.row.uid for item in chunk], _SOURCE_ITEMS)
+    fetched = fetch_tolerant(src, [item.row.uid for item in chunk], _SOURCE_ITEMS)
     checked: dict[int, dict[bytes, Any] | str] = {}
     for item in chunk:
         data = fetched.get(item.row.uid)

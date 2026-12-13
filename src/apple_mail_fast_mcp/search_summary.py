@@ -32,6 +32,7 @@ from .imap_connector import (
     _reject_control_chars,
     _search_charset,
 )
+from .imap_fetch import FetchIssue, fetch_tolerant
 from .query_moves import _socket_timeout, recipient_criteria
 from .utils import address_domain, extract_address
 
@@ -142,6 +143,11 @@ class _Tally:
     unread: int = 0
     flagged: int = 0
     interrupted: bool = False
+    issues: list[FetchIssue] = field(default_factory=list)
+
+    @property
+    def unreadable(self) -> list[dict[str, Any]]:
+        return [issue.as_dict() for issue in self.issues if not issue.included]
 
     def add(self, by: str, data: Any, received_since: datetime | None) -> None:
         # No ENVELOPE means this is not the reply that was asked for: a
@@ -228,7 +234,13 @@ def summarize(
                     break
                 chunk = wanted[start:start + FETCH_CHUNK]
                 try:
-                    fetched = client.fetch(chunk, ["ENVELOPE", "FLAGS", "INTERNALDATE"])
+                    # A message the server answers unreadably is left out,
+                    # named in ``unreadable``, and keeps the window from
+                    # reading as fully covered.
+                    fetched = fetch_tolerant(
+                        client, chunk, ["ENVELOPE", "FLAGS", "INTERNALDATE"],
+                        issues=tally.issues, skip_unreadable=True,
+                    )
                 except (IMAPClientAbortError, OSError) as exc:
                     if not tally.attempted:
                         raise
@@ -247,6 +259,8 @@ def summarize(
     ranked = _ranked(counts, by)
     shown, rest = ranked[:group_limit], ranked[group_limit:]
     result: dict[str, Any] = {} if not tally.interrupted else {"interrupted": True}
+    if tally.unreadable:
+        result["unreadable"] = tally.unreadable
     return {
         **result,
         # Always by address, whatever the grouping: it costs nothing extra
@@ -259,7 +273,7 @@ def summarize(
         # messages not read cannot be checked against the hour.
         "total": len(uids) - too_old,
         "scanned": scanned,
-        "window_fully_covered": tally.attempted >= len(uids),
+        "window_fully_covered": tally.attempted >= len(uids) and not tally.unreadable,
         "unread": unread,
         "flagged": flagged,
         "groups": [{"key": key, "count": count} for key, count in shown],

@@ -49,6 +49,7 @@ from .exceptions import (
     MailMailboxNotFoundError,
     MailMessageNotFoundError,
     MailMessageReadIncompleteError,
+    MailMessageUnreadableError,
     MailMoveIncompleteError,
     MailRuleNotFoundError,
     MailSafetyError,
@@ -2137,6 +2138,7 @@ def _query_move_journal_path() -> Path:
 
 
 _QUERY_MOVE_ERROR_TYPES: tuple[tuple[type[Exception], str], ...] = (
+    (MailMessageUnreadableError, "message_unreadable"),
     (query_moves.PreviewNotFoundError, "preview_not_found"),
     (query_moves.PreviewTooLargeError, "max_count_exceeded"),
     (query_moves.SelectionStaleError, "selection_stale"),
@@ -2192,6 +2194,10 @@ def _query_move_error(
     result: dict[str, Any] = {
         "success": False, "error": str(exc), "error_type": error_type,
     }
+    if isinstance(exc, MailMessageUnreadableError):
+        # Name the messages so the caller can look at them in Mail, which
+        # reads them; nothing was changed for them.
+        result["unreadable"] = exc.issues
     if isinstance(exc, MailKeychainEntryNotFoundError):
         account = getattr(exc, "mail_account", None) or account
     if account and isinstance(exc, MailKeychainEntryNotFoundError):
@@ -3799,6 +3805,9 @@ def _grouped_statistics(
     if summary.get("interrupted"):
         # The connection dropped part-way: the counts cover what was read.
         statistics["interrupted"] = True
+    if summary.get("unreadable"):
+        # Messages the server answered unreadably; not counted, not missing.
+        statistics["unreadable"] = summary["unreadable"]
     operation_logger.log_operation(
         "get_statistics", {"account": account, "mailbox": mailbox, "by": by}, "success"
     )

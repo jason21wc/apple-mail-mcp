@@ -18,7 +18,7 @@ from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, cast
 
-from imapclient.exceptions import IMAPClientError, LoginError
+from imapclient.exceptions import IMAPClientError, LoginError, ProtocolError
 
 from .draft_builder import (
     build_draft_mime,
@@ -49,6 +49,7 @@ from .exceptions import (
     MailMailboxNotEmptyError,
     MailMailboxNotFoundError,
     MailMessageNotFoundError,
+    MailMessageReadIncompleteError,
     MailMoveIncompleteError,
     MailRuleNotFoundError,
     MailSafetyError,
@@ -1190,6 +1191,20 @@ class AppleMailConnector:
             )
             return
 
+        if isinstance(exc, (ProtocolError, MailMessageReadIncompleteError)):
+            # The server described one message in a way that could not be
+            # read (iCloud can garble ENVELOPE for an odd display name). The
+            # connection answered; only that message's reply was bad.
+            # Opening the breaker would turn one message into 30 s of
+            # "unchecked" for every later IMAP read on a healthy account.
+            logger.warning(
+                "IMAP reply for a message on %s could not be read (%s); "
+                "account left open for IMAP",
+                account,
+                exc,
+            )
+            return
+
         # Non-benign failure: open the breaker.
         self._imap_failure_until[account] = (
             time.monotonic() + self._IMAP_BREAKER_TTL_S
@@ -2056,6 +2071,7 @@ class AppleMailConnector:
         include_attachments: bool = False,
         body_contains: str | None = None,
         text_contains: str | None = None,
+        on_warning: Callable[[str], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Run search_messages through the IMAP path.
 
@@ -2088,6 +2104,7 @@ class AppleMailConnector:
             include_attachments=include_attachments,
             body_contains=body_contains,
             text_contains=text_contains,
+            on_warning=on_warning,
         )
 
     def search_messages(
@@ -2168,6 +2185,7 @@ class AppleMailConnector:
                     include_attachments,
                     body_contains,
                     text_contains,
+                    on_warning=on_warning,
                 )
                 if cutoff_dt is not None:
                     result = _filter_imap_results_to_cutoff(result, cutoff_dt)
