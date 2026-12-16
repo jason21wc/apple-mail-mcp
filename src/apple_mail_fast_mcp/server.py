@@ -2937,7 +2937,8 @@ async def preview_add_label(
         deleting) and ``content_checked``;
         ``rows_not_reached`` (time ran out before these were checked: run
         the preview again after committing, or split the file; they are
-        NOT known to lack a copy); ``threads_checked``;
+        NOT known to lack a copy; preview again until it is 0, each
+        call gets further); ``threads_checked``; ``threads_remembered``;
         ``size_difference`` (how the two servers' sizes compared);
         ``preview_id`` (null when nothing is waiting); ``expires_in_seconds``.
 
