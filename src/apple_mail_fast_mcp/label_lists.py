@@ -100,8 +100,11 @@ CONTENT_SECONDS = 10.0
 """Reading parts gets this long of its own too. A preview re-reads every
 row's headers on both servers each call, which can take most of the budget
 on a long list, and the parts it has not read yet are the only new work.
-Budget plus both allowances stays well under the client's 60 s limit: past
-that the server is restarted and everything remembered is lost."""
+Neither allowance runs past ``CALL_CEILING_SECONDS``."""
+CALL_CEILING_SECONDS = 35.0
+"""No stage's own time runs past this long into a preview. The client
+restarts the server when a call passes about 60 s, which also loses
+everything remembered; measured cold calls reached 41 s without this."""
 THREAD_MEMORY_LIMIT = 200_000
 """Most threads whose members are remembered between previews."""
 NEW_MAIL_LIMIT = 5_000
@@ -841,7 +844,10 @@ class _Floor(_Budget):
         self._shared, self._own = shared, own
 
     def spent(self) -> bool:
-        return self._shared.spent() and self._own.spent()
+        shared = self._shared
+        if shared._clock() - shared._started >= CALL_CEILING_SECONDS:
+            return True
+        return shared.spent() and self._own.spent()
 
 
 def _read_gmail(client: Any, work: _Work, live_validity: int, label: str,

@@ -2002,3 +2002,27 @@ class TestPartReadingHasTimeOfItsOwn:
         monkeypatch.setattr(ll, "CONTENT_SECONDS", 0.0)
         preview = self._run(world, monkeypatch)
         assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
+
+
+class TestCallCeiling:
+    def test_own_time_ends_at_the_ceiling(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "CALL_CEILING_SECONDS", 150.0)
+        for uid in range(1, 61):
+            world.pair(uid)
+        now = [0.0]
+
+        def clock() -> float:
+            # Each look at the clock is 1 s later; the thread check's own
+            # time is endless, so only the ceiling can stop it.
+            now[0] += 1.0
+            return now[0]
+
+        whole = world.preview(clock=clock, thread_seconds=10_000.0)
+        assert (whole["to_label"], whole["rows_not_reached"]) == (60, 0)
+        monkeypatch.setattr(ll, "CALL_CEILING_SECONDS", 0.0)
+        world.threads = ll.ThreadMemory()
+        now[0] = 0.0
+        capped = world.preview(clock=clock, thread_seconds=10_000.0)
+        assert capped["to_label"] == 20
