@@ -14,7 +14,7 @@ import csv
 import dataclasses
 import json
 import quopri
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -126,6 +126,8 @@ class GmailClient:
         self.fail_store: Exception | None = None
         self.ignore_store = False
         self.on_peek: Any = None
+        self.report_uidnext = True
+        self.next_uid: dict[str, int] = {}
 
     def add(
         self, uid: int, *, thread: int | None = None, in_source: bool = True,
@@ -142,6 +144,7 @@ class GmailClient:
         message.update(fields)
         self.messages[msgid] = message
         self.folders[ALL_MAIL][3000 + uid] = msgid
+        self.next_uid[ALL_MAIL] = max(self.next_uid.get(ALL_MAIL, 1), 3001 + uid)
         if in_source:
             self.folders[SOURCE][uid] = msgid
             message["labels"].add(SOURCE)
@@ -160,7 +163,12 @@ class GmailClient:
     def select_folder(self, name: str, readonly: bool = False) -> dict[bytes, Any]:
         self.selected.append((name, readonly))
         self._folder = name
-        return {b"UIDVALIDITY": self.uidvalidity[name]}
+        answer: dict[bytes, Any] = {b"UIDVALIDITY": self.uidvalidity[name]}
+        if self.report_uidnext:
+            answer[b"UIDNEXT"] = self.next_uid.get(
+                name, max(self.folders[name], default=0) + 1
+            )
+        return answer
 
     def fetch(self, uids: list[int], parts: list[str]) -> dict[int, dict[bytes, Any]]:
         self.fetches.append((self._folder, list(uids), list(parts)))
@@ -197,6 +205,11 @@ class GmailClient:
 
     def search(self, criteria: list[Any], charset: str | None = None) -> list[int]:
         self.searches.append(criteria)
+        if criteria and criteria[0] == "UID":
+            low = int(str(criteria[1]).split(":")[0])
+            held = sorted(self.folders[self._folder])
+            # As IMAP does: "n:*" always takes in the highest UID.
+            return [u for u in held if u >= low] or held[-1:]
         threads: set[int] = set()
 
         def walk(items: Any) -> None:
@@ -317,6 +330,7 @@ class World:
         self.icloud_conn = Connector(self.icloud, "imap.mail.me.com", "me@icloud.com")
         self.store = ll.LabelStore()
         self.matches = ll.ContentMemory()
+        self.threads = ll.ThreadMemory()
         self.rows: list[ll.Row] = []
         self.asked: list[str] = []
 
@@ -341,7 +355,7 @@ class World:
     def preview(self, **overrides: Any) -> dict[str, Any]:
         args: dict[str, Any] = {
             "account": "Work", "source_mailbox": SOURCE, "label": LABEL,
-            "rows": self.rows, "matches": self.matches,
+            "rows": self.rows, "matches": self.matches, "threads": self.threads,
         }
         args.update(overrides)
         return ll.preview(self.gmail_conn, self.copies, self.store, **args)
@@ -1814,3 +1828,201 @@ class TestNameCell:
         for as_written in (False, True):
             with pytest.raises(ValueError, match="empty"):
                 ll._name("  ", 2, "copy_mailbox", as_written=as_written)
+
+
+class TestThreadMemory:
+    """Long lists: what All Mail showed of a thread is kept between previews."""
+
+    @staticmethod
+    def _thread_searches(world: World) -> list[list[Any]]:
+        return [c for c in world.gmail.searches if c and c[0] != "UID"]
+
+    @staticmethod
+    def _pressed(world: World) -> Callable[[], float]:
+        """Every look at the clock is 100 s later: only the first unit of
+        each stage runs."""
+        now = [0.0]
+
+        def clock() -> float:
+            now[0] += 100.0
+            return now[0]
+        return clock
+
+    def test_a_second_preview_does_not_search_remembered_threads(
+        self, world: World
+    ) -> None:
+        for uid in range(1, 61):
+            world.pair(uid)
+        first = world.preview()
+        assert (first["to_label"], first["threads_remembered"]) == (60, 0)
+        searched = len(self._thread_searches(world))
+        second = world.preview()
+        assert (second["to_label"], second["threads_checked"]) == (60, 60)
+        assert second["threads_remembered"] == 60
+        assert len(self._thread_searches(world)) == searched
+
+    def test_each_call_gets_further_when_time_is_short(self, world: World) -> None:
+        for uid in range(1, 61):
+            world.pair(uid)
+        seen = []
+        for _ in range(3):
+            preview = world.preview(clock=self._pressed(world), thread_seconds=0.0)
+            seen.append((preview["to_label"], preview["rows_not_reached"]))
+        assert seen == [(20, 40), (40, 20), (60, 0)]
+
+    def test_the_thread_check_has_time_of_its_own(self, world: World) -> None:
+        for uid in range(1, 61):
+            world.pair(uid)
+        pressed = self._pressed(world)
+
+        def clock() -> float:
+            # Reading the copies used up the budget; the thread check is quick.
+            return 0.0 if getattr(world.gmail, "_folder", None) == ALL_MAIL else pressed()
+
+        preview = world.preview(clock=clock)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (60, 0)
+
+    def test_a_reply_that_arrives_later_is_caught(self, world: World) -> None:
+        world.pair(1, thread=42)
+        world.pair(2, thread=42)
+        assert world.preview()["to_label"] == 2
+        world.gmail.add(3, thread=42, in_source=False)
+        again = world.preview()
+        assert _left_out(again) == {"thread_has_other_messages": 2}
+        assert again["thread_held_back"]["by_message_not_in_list"] == [1, 2]
+        assert again["threads_remembered"] == 0
+
+    def test_new_mail_in_other_threads_keeps_the_rest(self, world: World) -> None:
+        world.pair(1, thread=42)
+        world.pair(2, thread=43)
+        world.preview()
+        world.gmail.add(3, thread=43, in_source=False)
+        again = world.preview()
+        assert again["threads_remembered"] == 1
+        assert again["to_label"] == 1
+        assert _left_out(again) == {"thread_has_other_messages": 1}
+
+    def test_a_row_that_fails_later_holds_its_remembered_thread(
+        self, world: World
+    ) -> None:
+        world.pair(1, thread=42)
+        world.pair(2, thread=42)
+        world.preview()
+        del world.icloud.folders["Opportunities/Hotels"][102]
+        again = world.preview()
+        assert again["threads_remembered"] == 1
+        assert again["to_label"] == 0
+        assert again["thread_held_back"]["by_listed_row_that_failed"] == [1]
+
+    def test_without_uidnext_nothing_is_remembered(self, world: World) -> None:
+        world.gmail.report_uidnext = False
+        world.pair(1)
+        world.preview()
+        searched = len(self._thread_searches(world))
+        assert world.preview()["threads_remembered"] == 0
+        assert len(self._thread_searches(world)) == searched + 1
+
+    def test_a_rebuilt_all_mail_forgets(self, world: World) -> None:
+        world.pair(1)
+        world.preview()
+        world.gmail.uidvalidity[ALL_MAIL] += 1
+        assert world.preview()["threads_remembered"] == 0
+
+    def test_a_new_message_of_unknown_thread_forgets(self, world: World) -> None:
+        world.pair(1, thread=42)
+        world.pair(2, thread=43)
+        world.preview()
+        world.gmail.add(3, thread=44, in_source=False)
+        world.gmail.messages[9003]["hide_thread"] = True
+        assert world.preview()["threads_remembered"] == 0
+
+    def test_too_much_new_mail_forgets(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "NEW_MAIL_LIMIT", 1)
+        world.pair(1, thread=42)
+        world.preview()
+        world.gmail.add(5, thread=50, in_source=False)
+        world.gmail.add(6, thread=51, in_source=False)
+        assert world.preview()["threads_remembered"] == 0
+
+    def test_another_login_does_not_share_it(self, world: World) -> None:
+        world.pair(1)
+        world.preview()
+        world.gmail_conn._email = "someone@work.example"
+        assert world.preview()["threads_remembered"] == 0
+
+    def test_the_memory_is_bounded(self) -> None:
+        memory = ll.ThreadMemory(limit=1)
+        place = (("h", "e"), ALL_MAIL, 1)
+        assert memory.catch_up(None, place, 10)
+        memory.put(place, 1, frozenset({1, 2}))
+        memory.put(place, 2, frozenset({3, 4}))
+        assert memory.get(place, 1) is None
+        assert memory.get(place, 2) == frozenset({3, 4})
+
+    def test_a_place_that_cannot_be_named_is_not_remembered(self) -> None:
+        memory = ll.ThreadMemory()
+        assert not memory.catch_up(None, None, 10)
+        assert not memory.catch_up(None, ("x", ALL_MAIL, 1), None)
+
+
+class TestPartReadingHasTimeOfItsOwn:
+    def _run(self, world: World, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        for uid in range(1, 6):
+            world.pair(uid, parts=[_text(PROSE)],
+                       copy_changes={"parts": [_text(PROSE + b"\r\n")]})
+        now, frozen = [0.0], [False]
+        original = ll._read_contents
+
+        def reading(*args: Any, **kwargs: Any) -> None:
+            frozen[0] = True  # the headers used up the budget; parts are quick
+            original(*args, **kwargs)
+            frozen[0] = False
+
+        monkeypatch.setattr(ll, "_read_contents", reading)
+
+        def clock() -> float:
+            if not frozen[0]:
+                now[0] += 100.0
+            return now[0]
+
+        # The preview's own budget is spent from the start.
+        return world.preview(clock=clock, budget=0.0)
+
+    def test_all_parts_are_read_when_they_are_quick(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        preview = self._run(world, monkeypatch)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (5, 0)
+
+    def test_without_its_own_time_only_the_first_is_read(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "CONTENT_SECONDS", 0.0)
+        preview = self._run(world, monkeypatch)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
+
+
+class TestCallCeiling:
+    def test_own_time_ends_at_the_ceiling(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "CALL_CEILING_SECONDS", 150.0)
+        for uid in range(1, 61):
+            world.pair(uid)
+        now = [0.0]
+
+        def clock() -> float:
+            # Each look at the clock is 1 s later; the thread check's own
+            # time is endless, so only the ceiling can stop it.
+            now[0] += 1.0
+            return now[0]
+
+        whole = world.preview(clock=clock, thread_seconds=10_000.0)
+        assert (whole["to_label"], whole["rows_not_reached"]) == (60, 0)
+        monkeypatch.setattr(ll, "CALL_CEILING_SECONDS", 0.0)
+        world.threads = ll.ThreadMemory()
+        now[0] = 0.0
+        capped = world.preview(clock=clock, thread_seconds=10_000.0)
+        assert capped["to_label"] == 20

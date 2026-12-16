@@ -188,6 +188,15 @@ label that must already exist and cannot be a system or trash label.
   across All Mail.
 - **Unchecked is not "no".** A failed read fails the preview. Rows the time
   ran out for are reported as not reached and can be previewed again.
+- **Each preview gets further (2026-12-16).** A preview re-reads every row
+  on both servers, so on a long list the header reads used up the 20 s budget
+  and later stages restarted at the same place every call. Part-read verdicts
+  were already remembered; thread members now are too (`ThreadMemory`, good
+  as of All Mail's UIDNEXT, with any thread gaining a new message forgotten
+  before use), and part reading and the thread check each get 10 s of their
+  own, ending 35 s into the call at the latest: the client restarts the
+  server past about 60 s, which would also wipe what is remembered. Measured
+  on a 1,947-row list: 21 calls to finish, one 18 s call once warm.
 - **Not general on purpose.** A "copy listed messages" tool would create
   real duplicates on any server that is not Gmail, the opposite of this job.
 

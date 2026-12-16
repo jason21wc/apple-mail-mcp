@@ -92,6 +92,24 @@ THREAD_BATCH = 20
 """Threads per search of All Mail. Each one adds a level of nesting to the
 search, so the batch is kept small."""
 TIME_BUDGET_SECONDS = 20.0
+THREAD_SECONDS = 10.0
+"""The thread check's own time, on top of whatever the preview's budget
+left it. Reading the copies can use up the whole budget on every call of a
+long list, and without time of its own the check would do one batch a call."""
+CONTENT_SECONDS = 10.0
+"""Reading parts gets this long of its own too. A preview re-reads every
+row's headers on both servers each call, which can take most of the budget
+on a long list, and the parts it has not read yet are the only new work.
+Neither allowance runs past ``CALL_CEILING_SECONDS``."""
+CALL_CEILING_SECONDS = 35.0
+"""No stage's own time runs past this long into a preview. The client
+restarts the server when a call passes about 60 s, which also loses
+everything remembered; measured cold calls reached 41 s without this."""
+THREAD_MEMORY_LIMIT = 200_000
+"""Most threads whose members are remembered between previews."""
+NEW_MAIL_LIMIT = 5_000
+"""More new messages in All Mail than this since the last preview, and the
+thread memory is dropped rather than brought up to date."""
 PREVIEW_TTL_SECONDS = 900.0
 HOLD_LIMIT_SECONDS = 3600.0
 """However often a commit renews it, a preview is not used past this long
@@ -656,6 +674,106 @@ class ContentMemory:
 _MEMORY = ContentMemory()
 
 
+class ThreadMemory:
+    """Which messages each Gmail thread held, kept between previews.
+
+    Checking a thread means searching All Mail, which takes about a second
+    for every twenty threads; a long list never gets through them in one
+    call, and a preview starts from the top each time. What is kept is the
+    thread's members (their X-GM-MSGIDs), never a verdict: each preview
+    judges a remembered thread again against the rows as they check out in
+    that run.
+
+    Members are good as of an All Mail UIDNEXT. Any message that joins a
+    thread, a reply, an un-archived or un-trashed message, gets a new UID in
+    All Mail at or above it, so before a preview uses the memory it reads
+    the threads of every message that arrived since and forgets those. A
+    message that leaves a thread can only make a remembered thread look
+    bigger than it is, which holds it back: never the other way. When All
+    Mail does not report UIDNEXT, or its UIDVALIDITY changes, nothing is
+    remembered. Bounded, in memory, gone on restart.
+    """
+
+    def __init__(self, limit: int = THREAD_MEMORY_LIMIT) -> None:
+        self._limit = limit
+        self._lock = threading.Lock()
+        # By (server identity, All Mail's name, its UIDVALIDITY):
+        # the UIDNEXT the members are good to, and the members by thread.
+        self._places: dict[Any, tuple[int, dict[int, frozenset[int]]]] = {}
+
+    def catch_up(self, client: Any, place: Any, uidnext: int | None) -> bool:
+        """Bring the memory for ``place`` up to ``uidnext``; All Mail must
+        be selected. False when nothing may be remembered there this run.
+
+        Called before any thread is searched, so a message that arrives
+        during the preview is at or above ``uidnext`` and is caught next time.
+        """
+        if place is None or not isinstance(uidnext, int) or uidnext <= 0:
+            return False
+        with self._lock:
+            known = self._places.get(place)
+        if known is None or uidnext < known[0]:
+            self._reset(place, uidnext)
+            return True
+        as_of = known[0]
+        if uidnext == as_of:
+            return True
+        new = sorted(
+            uid for uid in (int(u) for u in client.search(["UID", f"{as_of}:*"]))
+            if uid >= as_of
+        )
+        if len(new) > NEW_MAIL_LIMIT:
+            self._reset(place, uidnext)
+            return True
+        touched: set[int] = set()
+        for start in range(0, len(new), FETCH_CHUNK * 5):
+            chunk = new[start:start + FETCH_CHUNK * 5]
+            fetched = fetch_tolerant(client, chunk, ["X-GM-THRID"])
+            for uid in chunk:
+                thread = (fetched.get(uid) or {}).get(b"X-GM-THRID")
+                if thread is None:
+                    # A new message whose thread is unknown could belong to
+                    # any of them.
+                    self._reset(place, uidnext)
+                    return True
+                touched.add(int(thread))
+        with self._lock:
+            current = self._places.get(place)
+            if current is None or current[0] != as_of:
+                # Another preview moved it meanwhile: start again.
+                self._places[place] = (uidnext, {})
+                return True
+            threads = current[1]
+            for thread in touched:
+                threads.pop(thread, None)
+            self._places[place] = (uidnext, threads)
+        return True
+
+    def _reset(self, place: Any, uidnext: int) -> None:
+        with self._lock:
+            self._places[place] = (uidnext, {})
+
+    def get(self, place: Any, thread: int) -> frozenset[int] | None:
+        with self._lock:
+            known = self._places.get(place)
+            return None if known is None else known[1].get(thread)
+
+    def put(self, place: Any, thread: int, members: frozenset[int]) -> None:
+        with self._lock:
+            known = self._places.get(place)
+            if known is None:
+                return
+            threads = known[1]
+            threads[thread] = members
+            while sum(len(t) for _u, t in self._places.values()) > self._limit:
+                victim = next(p for p, (_u, t) in self._places.items() if t)
+                bucket = self._places[victim][1]
+                del bucket[next(iter(bucket))]
+
+
+_THREADS = ThreadMemory()
+
+
 def _lower(value: Any) -> str:
     if isinstance(value, (bytes, bytearray)):
         value = bytes(value).decode("ascii", errors="replace")
@@ -684,6 +802,7 @@ class _Work:
     seen: dict[int, _Seen] = field(default_factory=dict)  # by line
     gaps: list[int] = field(default_factory=list)  # Gmail size minus copy size
     threads_checked: int = 0
+    threads_remembered: int = 0
     gmail_complete: bool = True
     # By line: the two bodies of a row refused as body_differs (Gmail's,
     # then the copy's), and what held back a row whose thread did not qualify.
@@ -712,6 +831,23 @@ class _Budget:
 
     def spent(self) -> bool:
         return self._clock() - self._started >= self._seconds
+
+    def with_own(self, seconds: float) -> _Budget:
+        """This budget, but not spent until ``seconds`` more from now have
+        gone too: a stage that must not be starved by those before it."""
+        return _Floor(self, _Budget(seconds, self._clock))
+
+
+class _Floor(_Budget):
+    def __init__(self, shared: _Budget, own: _Budget) -> None:
+        super().__init__(0.0, shared._clock)
+        self._shared, self._own = shared, own
+
+    def spent(self) -> bool:
+        shared = self._shared
+        if shared._clock() - shared._started >= CALL_CEILING_SECONDS:
+            return True
+        return shared.spent() and self._own.spent()
 
 
 def _read_gmail(client: Any, work: _Work, live_validity: int, label: str,
@@ -991,6 +1127,7 @@ def _read_contents(
     memory: ContentMemory,
 ) -> None:
     """The second pass: read parts for the rows the first pass left waiting."""
+    budget = budget.with_own(CONTENT_SECONDS)
     started = False
     for connector, pending in readable.values():
         waiting = {
@@ -1113,7 +1250,9 @@ def _require_all_mail(gmail: _Connector, client: Any) -> str:
 
 
 def _check_threads(
-    client: Any, all_mail: str, work: _Work, budget: _Budget
+    client: Any, all_mail: str, work: _Work, budget: _Budget,
+    memory: ThreadMemory | None = None, identity: Any = None,
+    thread_seconds: float = THREAD_SECONDS,
 ) -> None:
     """Stage three: hold back every thread with a message that does not qualify.
 
@@ -1127,9 +1266,61 @@ def _check_threads(
     Rows that already carry the label go through this too, so a thread that
     gained a message after it was labelled is reported.
     """
+    found = _rows_by_thread(work)
+    if found is None:
+        return
+    row_status, by_thread = found
+    selected = client.select_folder(all_mail, readonly=True)
+    place = _memory_place(client, selected, all_mail, memory, identity)
+    budget = budget.with_own(thread_seconds)
+
+    def expected_of(thread: int) -> set[int | None]:
+        return {work.seen[r.line].gm_id for r in by_thread[thread]}
+
+    def judge(batch: list[int], members: dict[int, set[int]]) -> None:
+        causes: dict[int, set[str]] = {}
+        expected = {thread: expected_of(thread) for thread in batch}
+        verdicts = _judge_threads(
+            batch, members, row_status, expected, work.gmail_complete, causes
+        )
+        for thread in batch:
+            work.threads_checked += 1
+            if verdicts[thread] != _OK:
+                _settle(work, by_thread[thread], verdicts[thread])
+                for row in by_thread[thread]:
+                    work.held[row.line] = causes.get(thread, set())
+
+    unknown = []
+    for thread in sorted(by_thread):
+        known = memory.get(place, thread) if memory and place else None
+        if known is None:
+            unknown.append(thread)
+        else:
+            work.threads_remembered += 1
+            judge([thread], {thread: set(known)})
+    for start in range(0, len(unknown), THREAD_BATCH):
+        batch = unknown[start:start + THREAD_BATCH]
+        if start and budget.spent():
+            for thread in unknown[start:]:
+                _settle(work, by_thread[thread], _NOT_REACHED)
+            return
+        members = _thread_members(client, batch)
+        if memory and place:
+            for thread in batch:
+                # Only a thread All Mail showed whole is worth keeping.
+                if expected_of(thread) <= members.get(thread, set()):
+                    memory.put(place, thread, frozenset(members[thread]))
+        judge(batch, members)
+
+
+def _rows_by_thread(
+    work: _Work,
+) -> tuple[dict[int, str], dict[int, list[Row]]] | None:
+    """Every read row's status by X-GM-MSGID, and the rows still in the
+    running by thread; None when no row is."""
     candidates = [r for r in work.rows if work.status.get(r.line) == _OK]
     if not candidates:
-        return
+        return None
     row_status: dict[int, str] = {}
     for row in work.rows:
         seen = work.seen.get(row.line)
@@ -1141,33 +1332,44 @@ def _check_threads(
         if seen.thread is None or seen.gm_id is None:
             raise IMAPClientError(_INCOMPLETE_ANSWER)
         by_thread.setdefault(seen.thread, []).append(row)
-    threads = sorted(by_thread)
-    client.select_folder(all_mail, readonly=True)
-    for start in range(0, len(threads), THREAD_BATCH):
-        batch = threads[start:start + THREAD_BATCH]
-        if start and budget.spent():
-            for thread in threads[start:]:
-                _settle(work, by_thread[thread], _NOT_REACHED)
-            return
-        expected = {
-            thread: {work.seen[r.line].gm_id for r in by_thread[thread]}
-            for thread in batch
-        }
-        causes: dict[int, set[str]] = {}
-        verdicts = _thread_verdicts(
-            client, batch, row_status, expected, work.gmail_complete, causes
-        )
-        for thread in batch:
-            work.threads_checked += 1
-            if verdicts[thread] != _OK:
-                _settle(work, by_thread[thread], verdicts[thread])
-                for row in by_thread[thread]:
-                    work.held[row.line] = causes.get(thread, set())
+    return row_status, by_thread
 
 
-def _thread_verdicts(
-    client: Any,
+def _memory_place(
+    client: Any, selected: dict[bytes, Any], all_mail: str,
+    memory: ThreadMemory | None, identity: Any,
+) -> Any:
+    """Where in the memory this account's All Mail is, brought up to date;
+    None when nothing may be remembered this run."""
+    if memory is None or identity is None or not all(identity):
+        return None
+    validity = _uidvalidity(selected)
+    if validity is None:
+        return None
+    place = (identity, all_mail, validity)
+    return place if memory.catch_up(client, place, selected.get(b"UIDNEXT")) else None
+
+
+def _thread_members(client: Any, batch: list[int]) -> dict[int, set[int]]:
+    """Every message All Mail shows in each thread, by X-GM-MSGID."""
+    uids = sorted(int(u) for u in client.search(_thread_criteria(batch)))
+    members: dict[int, set[int]] = {}
+    for start in range(0, len(uids), FETCH_CHUNK * 5):
+        chunk = uids[start:start + FETCH_CHUNK * 5]
+        fetched = fetch_tolerant(client, chunk, ["X-GM-THRID", "X-GM-MSGID"])
+        for uid in chunk:
+            data = fetched.get(uid) or {}
+            thread, gm_id = data.get(b"X-GM-THRID"), data.get(b"X-GM-MSGID")
+            if thread is None or gm_id is None:
+                # A member that cannot be identified is not "no member".
+                raise IMAPClientError(_INCOMPLETE_ANSWER)
+            members.setdefault(int(thread), set()).add(int(gm_id))
+    return members
+
+
+def _judge_threads(
     batch: list[int],
+    members: dict[int, set[int]],
     row_status: dict[int, str],
     expected: dict[int, set[int | None]],
     gmail_complete: bool,
@@ -1181,20 +1383,9 @@ def _thread_verdicts(
     to know which: the first is fixed by the copy, the second by the list.
     """
     other = "thread_has_other_messages"
-    uids = sorted(int(u) for u in client.search(_thread_criteria(batch)))
     verdicts: dict[int, str] = {}
-    members: dict[int, set[int]] = {}
-    for start in range(0, len(uids), FETCH_CHUNK * 5):
-        chunk = uids[start:start + FETCH_CHUNK * 5]
-        fetched = fetch_tolerant(client, chunk, ["X-GM-THRID", "X-GM-MSGID"])
-        for uid in chunk:
-            data = fetched.get(uid) or {}
-            thread, gm_id = data.get(b"X-GM-THRID"), data.get(b"X-GM-MSGID")
-            if thread is None or gm_id is None:
-                # A member that cannot be identified is not "no member".
-                raise IMAPClientError(_INCOMPLETE_ANSWER)
-            thread, gm_id = int(thread), int(gm_id)
-            members.setdefault(thread, set()).add(gm_id)
+    for thread in batch:
+        for gm_id in sorted(members.get(thread, set())):
             status = row_status.get(gm_id)
             if status == _OK:
                 continue
@@ -1321,6 +1512,7 @@ def _report(work: _Work, label: str) -> tuple[dict[str, Any], list[Row]]:
         **_content_report(work),
         "rows_not_reached": not_reached,
         "threads_checked": work.threads_checked,
+        "threads_remembered": work.threads_remembered,
         "label": label,
         "preview_id": None,
     }
@@ -1347,6 +1539,8 @@ def preview(
     budget: float = TIME_BUDGET_SECONDS,
     clock: Callable[[], float] = time.monotonic,
     matches: ContentMemory | None = None,
+    threads: ThreadMemory | None = None,
+    thread_seconds: float = THREAD_SECONDS,
 ) -> dict[str, Any]:
     """Check every row against both servers. Changes nothing."""
     _reject_control_chars(source_mailbox, "source_mailbox")
@@ -1369,7 +1563,11 @@ def preview(
             connector, client, (source_mailbox, validity), copies, work, timer,
             matches if matches is not None else _MEMORY,
         )
-        _check_threads(client, all_mail, work, timer)
+        _check_threads(
+            client, all_mail, work, timer,
+            threads if threads is not None else _THREADS, _identity(connector),
+            thread_seconds,
+        )
     result, to_label = _report(work, label)
     if to_label:
         result["preview_id"] = store.put(LabelEntry(
