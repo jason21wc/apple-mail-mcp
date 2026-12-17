@@ -197,6 +197,12 @@ label that must already exist and cannot be a system or trash label.
   own, ending 35 s into the call at the latest: the client restarts the
   server past about 60 s, which would also wipe what is remembered. Measured
   on a 1,947-row list: 21 calls to finish, one 18 s call once warm.
+- **The copies' headers get time too (2026-12-17).** The first live run
+  (seven lists, about 1,950 rows each) still stalled: Gmail's headers took
+  6-10 s and the copies' headers 8-13 s, so the shared 20 s often ended
+  before the last copy mailboxes. Those rows, and their threads, were not
+  reached on most calls, however much was remembered. The copies' header
+  check now gets 15 s of its own, under the same 35 s ceiling.
 - **Not general on purpose.** A "copy listed messages" tool would create
   real duplicates on any server that is not Gmail, the opposite of this job.
 
