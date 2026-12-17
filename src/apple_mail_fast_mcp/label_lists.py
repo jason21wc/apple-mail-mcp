@@ -100,7 +100,14 @@ CONTENT_SECONDS = 10.0
 """Reading parts gets this long of its own too. A preview re-reads every
 row's headers on both servers each call, which can take most of the budget
 on a long list, and the parts it has not read yet are the only new work.
-Neither allowance runs past ``CALL_CEILING_SECONDS``."""
+None of these allowances runs past ``CALL_CEILING_SECONDS``."""
+HEADER_SECONDS = 20.0
+"""Reading the headers (size, flags, structure, labels) gets this long of
+its own as well, once for Gmail's rows and once for the copies. Headers are
+not remembered between previews, so they must be read in full on every
+call: a row they do not reach cannot be judged, and neither can its thread.
+Measured on a 1,950-row list: Gmail's headers took 6-16 s and the copies'
+8-16 s, which a shared 20 s left unfinished on most calls."""
 CALL_CEILING_SECONDS = 35.0
 """No stage's own time runs past this long into a preview. The client
 restarts the server when a call passes about 60 s, which also loses
@@ -1095,6 +1102,7 @@ def _read_copies_in_two_passes(
                 row.copy_mailbox, []
             ).append(row)
     started = False
+    headers = budget.with_own(HEADER_SECONDS)
     readable: dict[str, tuple[_Connector, dict[str, list[Row]]]] = {}
     for account, mailboxes in by_account.items():
         pending = dict(mailboxes)
@@ -1112,7 +1120,7 @@ def _read_copies_in_two_passes(
             folders = _folders(client)
             for name, rows in pending.items():
                 started = _read_copy_mailbox(
-                    client, name, rows, folders.get(name), work, budget, started
+                    client, name, rows, folders.get(name), work, headers, started
                 )
     _read_contents(gmail, gmail_client, source, readable, work, budget, memory)
 
@@ -1558,7 +1566,7 @@ def preview(
                 "the server did not report UIDVALIDITY for the mailbox; a "
                 "preview cannot be bound to it safely"
             )
-        _read_gmail(client, work, validity, label, timer)
+        _read_gmail(client, work, validity, label, timer.with_own(HEADER_SECONDS))
         _read_copies(
             connector, client, (source_mailbox, validity), copies, work, timer,
             matches if matches is not None else _MEMORY,

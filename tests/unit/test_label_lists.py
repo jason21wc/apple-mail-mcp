@@ -1972,23 +1972,9 @@ class TestPartReadingHasTimeOfItsOwn:
         for uid in range(1, 6):
             world.pair(uid, parts=[_text(PROSE)],
                        copy_changes={"parts": [_text(PROSE + b"\r\n")]})
-        now, frozen = [0.0], [False]
-        original = ll._read_contents
-
-        def reading(*args: Any, **kwargs: Any) -> None:
-            frozen[0] = True  # the headers used up the budget; parts are quick
-            original(*args, **kwargs)
-            frozen[0] = False
-
-        monkeypatch.setattr(ll, "_read_contents", reading)
-
-        def clock() -> float:
-            if not frozen[0]:
-                now[0] += 100.0
-            return now[0]
-
-        # The preview's own budget is spent from the start.
-        return world.preview(clock=clock, budget=0.0)
+        # The preview's own budget is spent from the start (as if the headers
+        # had used it all), and reading the parts takes no time.
+        return world.preview(clock=lambda: 0.0, budget=0.0)
 
     def test_all_parts_are_read_when_they_are_quick(
         self, world: World, monkeypatch: pytest.MonkeyPatch
@@ -2002,6 +1988,62 @@ class TestPartReadingHasTimeOfItsOwn:
         monkeypatch.setattr(ll, "CONTENT_SECONDS", 0.0)
         preview = self._run(world, monkeypatch)
         assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
+
+
+class TestCopyHeadersHaveTimeOfTheirOwn:
+    BOXES = ("Opportunities/Hotels", "Opportunities/Office", "Opportunities/Land",
+             "Opportunities/Banks", "Opportunities/Legal")
+
+    def _run(self, world: World, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+        for uid, box in enumerate(self.BOXES, start=1):
+            world.pair(uid, mailbox=box)
+        # The preview's own budget is spent from the start (as if Gmail's
+        # headers had used it all), and reading the copies takes no time.
+        return world.preview(clock=lambda: 0.0, budget=0.0)
+
+    def test_every_copy_mailbox_is_read_when_they_are_quick(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        preview = self._run(world, monkeypatch)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (5, 0)
+
+    def test_without_its_own_time_only_the_first_is_read(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "HEADER_SECONDS", 0.0)
+        preview = self._run(world, monkeypatch)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
+
+    def test_its_own_time_still_ends_at_the_ceiling(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "CALL_CEILING_SECONDS", 0.0)
+        preview = self._run(world, monkeypatch)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
+
+
+class TestGmailHeadersHaveTimeOfTheirOwn:
+    def _run(self, world: World) -> dict[str, Any]:
+        for uid in range(1, 6):
+            world.pair(uid)
+        # The preview's own budget is spent from the start (as if connecting
+        # had used it all), and reading the headers takes no time.
+        return world.preview(clock=lambda: 0.0, budget=0.0)
+
+    def test_every_row_is_read_when_they_are_quick(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "FETCH_CHUNK", 2)
+        preview = self._run(world)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (5, 0)
+
+    def test_without_its_own_time_only_the_first_chunk_is_read(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "FETCH_CHUNK", 2)
+        monkeypatch.setattr(ll, "HEADER_SECONDS", 0.0)
+        preview = self._run(world)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (2, 3)
 
 
 class TestCallCeiling:
