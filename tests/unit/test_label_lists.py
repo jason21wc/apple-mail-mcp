@@ -2010,7 +2010,7 @@ class TestCopyHeadersHaveTimeOfTheirOwn:
     def test_without_its_own_time_only_the_first_is_read(
         self, world: World, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(ll, "COPY_HEADER_SECONDS", 0.0)
+        monkeypatch.setattr(ll, "HEADER_SECONDS", 0.0)
         preview = self._run(world, monkeypatch)
         assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
 
@@ -2020,6 +2020,30 @@ class TestCopyHeadersHaveTimeOfTheirOwn:
         monkeypatch.setattr(ll, "CALL_CEILING_SECONDS", 0.0)
         preview = self._run(world, monkeypatch)
         assert (preview["to_label"], preview["rows_not_reached"]) == (1, 4)
+
+
+class TestGmailHeadersHaveTimeOfTheirOwn:
+    def _run(self, world: World) -> dict[str, Any]:
+        for uid in range(1, 6):
+            world.pair(uid)
+        # The preview's own budget is spent from the start (as if connecting
+        # had used it all), and reading the headers takes no time.
+        return world.preview(clock=lambda: 0.0, budget=0.0)
+
+    def test_every_row_is_read_when_they_are_quick(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "FETCH_CHUNK", 2)
+        preview = self._run(world)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (5, 0)
+
+    def test_without_its_own_time_only_the_first_chunk_is_read(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(ll, "FETCH_CHUNK", 2)
+        monkeypatch.setattr(ll, "HEADER_SECONDS", 0.0)
+        preview = self._run(world)
+        assert (preview["to_label"], preview["rows_not_reached"]) == (2, 3)
 
 
 class TestCallCeiling:
