@@ -33,7 +33,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
 
-      - run: uv python install 3.10
+      - run: uv python install  # version comes from .python-version
 
       - run: uv sync --dev
 

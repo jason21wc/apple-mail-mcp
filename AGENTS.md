@@ -29,7 +29,7 @@ Establish a baseline with `make test` before implementation.
 
 ## Project map
 
-Python 3.10+, FastMCP, AppleScript via `osascript`, IMAP via `imapclient`, and
+Python 3.14+ (pinned in `.python-version`), FastMCP, AppleScript via `osascript`, IMAP via `imapclient`, and
 SMTP. The server exposes structured MCP tools for Apple Mail on macOS.
 
 All modules below live in `src/apple_mail_fast_mcp/`:

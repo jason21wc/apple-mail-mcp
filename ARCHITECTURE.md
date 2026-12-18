@@ -301,7 +301,11 @@ An attachment retrieval, end to end:
 
 ## Dependencies
 
-Python 3.10+, FastMCP, `osascript` (system), stdlib `imaplib`/`smtplib`.
+Python 3.14+, FastMCP, `osascript` (system), stdlib `imaplib`/`smtplib`.
+`.python-version` is the one place that sets the Python version; the server,
+local checks and GitHub workflows all read it through uv. `requires-python`
+matches it, so an older interpreter is refused. Upstream still supports 3.10:
+keep shared code compatible with it.
 Locked in `uv.lock`; audited by a weekly `dependency-audit.yml` workflow that is
 expected to stay green — see `_ai-context/OPERATIONS.md`.
 
