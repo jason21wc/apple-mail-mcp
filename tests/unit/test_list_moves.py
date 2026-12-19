@@ -14,7 +14,7 @@ import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,7 +27,7 @@ from apple_mail_fast_mcp import list_moves as lm
 from apple_mail_fast_mcp import query_moves as qm
 from apple_mail_fast_mcp.exceptions import MailMailboxNotFoundError
 
-WHEN = datetime(2026, 3, 1, 9, 0, tzinfo=timezone.utc)
+WHEN = datetime(2026, 3, 1, 9, 0, tzinfo=UTC)
 ACCOUNT = "iCloud"
 DEST = "_To Delete"
 Part = tuple[str, str, int]  # kind, subtype, size; a subtype of "pdf" is a file

@@ -1,7 +1,7 @@
 # Apple Mail MCP Server
 
 [![Tests](https://github.com/s-morgan-jeffries/apple-mail-fast-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/s-morgan-jeffries/apple-mail-fast-mcp/actions/workflows/test.yml)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 An MCP server that provides programmatic access to Apple Mail, enabling AI assistants like Claude to read, send, search, and manage emails on macOS.
@@ -30,7 +30,7 @@ Destructive operations (`delete_*`, `create_rule` with move/forward/delete actio
 ## Prerequisites
 
 - macOS 10.15 (Catalina) or later
-- Python 3.10 or later
+- Python 3.14 or later
 - Apple Mail configured with at least one account
 - [uv](https://docs.astral.sh/uv/) (recommended) or pip
 

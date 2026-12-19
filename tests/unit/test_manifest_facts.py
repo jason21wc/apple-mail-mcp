@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import csv
 import os
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -160,7 +160,7 @@ class TestFileRows:
     ) -> None:
         messages = _reports(4)
         for message in messages.values():
-            message["sent"] = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
+            message["sent"] = datetime(2026, 5, 1, 12, 0, tzinfo=UTC)
         conn = FakeConnector(StrictClient(messages))
         store = ax.ExportStore()
         preview = _preview(conn, store, tmp_path)

@@ -54,7 +54,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -453,7 +453,7 @@ def _has_label(data: dict[bytes, Any], label: str) -> bool:
 def _same_moment(one: Any, other: Any) -> bool:
     if isinstance(one, datetime) and isinstance(other, datetime):
         if one.tzinfo is not None and other.tzinfo is not None:
-            return one.astimezone(timezone.utc) == other.astimezone(timezone.utc)
+            return one.astimezone(UTC) == other.astimezone(UTC)
         return one.replace(tzinfo=None) == other.replace(tzinfo=None) and (
             (one.tzinfo is None) == (other.tzinfo is None)
         )
@@ -1665,7 +1665,7 @@ def _label_chunks(
 
 def _write_receipt(path: Path, entry: LabelEntry, uids: list[int]) -> None:
     record = {
-        "labelled_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "labelled_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "account": entry.account,
         "source_mailbox": entry.source_mailbox,
         "label": entry.label,

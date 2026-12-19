@@ -19,7 +19,7 @@ noticed.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +112,7 @@ def read_commit(here: Path | None = None) -> str:
 
 
 COMMIT_AT_START = read_commit()
-STARTED_AT = datetime.now(timezone.utc).isoformat(timespec="seconds")
+STARTED_AT = datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def report() -> dict[str, Any]:

@@ -66,7 +66,7 @@ injection channel into a tool that can delete mail.
 ## Constraints
 
 - **macOS only** — AppleScript and Mail.app are hard requirements.
-- **Python 3.10+**, FastMCP, `osascript`.
+- **Python 3.14+**, FastMCP, `osascript`.
 - **Performance floor:** each `osascript` call costs 100–300ms minimum; search
   runs 1–5s; bulk operations are capped at 100 items. These are properties of
   the platform, not tuning targets.

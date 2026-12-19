@@ -15,7 +15,7 @@ import dataclasses
 import json
 import quopri
 from collections.abc import Callable, Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +32,7 @@ LABEL = "_Dup in iCloud"
 ALL_MAIL = "[Gmail]/All Mail"
 GMAIL_VALIDITY = 11
 COPY_VALIDITY = 77
-WHEN = datetime(2025, 3, 4, 15, 30, tzinfo=timezone.utc)
+WHEN = datetime(2025, 3, 4, 15, 30, tzinfo=UTC)
 
 
 def _envelope(message: dict[str, Any]) -> Envelope:

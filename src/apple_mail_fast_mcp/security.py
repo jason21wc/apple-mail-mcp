@@ -305,7 +305,7 @@ def validate_attachment_size(size_bytes: int, max_size: int = 25 * 1024 * 1024) 
 # (label, compiled regex, high_signal). `label` is what surfaces to the agent
 # (readable, not the raw regex). `high_signal` patterns indicate manipulation /
 # exfiltration / secrecy and escalate risk_level to "high".
-_INJECTION_PATTERNS: list[tuple[str, "re.Pattern[str]", bool]] = [
+_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str], bool]] = [
     (
         "ignore previous instructions",
         re.compile(

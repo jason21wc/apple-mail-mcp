@@ -5196,7 +5196,7 @@ def _resolve_draft_attachments(
     attachment_paths: list[str] | None,
     existing_names: list[str],
     *, account: str | None = None,
-) -> tuple[list[Path] | None, "tempfile.TemporaryDirectory[str] | None"]:
+) -> tuple[list[Path] | None, tempfile.TemporaryDirectory[str] | None]:
     """Compute final attachment paths for an update_draft call.
 
     Semantics:
