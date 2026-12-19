@@ -262,6 +262,10 @@ inside Mail first, and that lookup fails for a label this size.
   byte for byte (one more CRLF at the very end of the copy is the only
   difference accepted). Only then is the one label removed, through All Mail by
   Gmail id. Nothing is deleted.
+- **Copy only, on request** (`keep_source_label`, 2026-12-18). The same proven
+  copy, with the label left on and Gmail only read. `preview_add_label` passes
+  a thread only when every message in it is still a row under the label, so
+  the owner's sent replies must be copied without losing theirs.
 - **No journal.** Every step is worked out again from the two servers; the
   destination is searched for the Message-ID before each append. One
   transfer per destination account at a time, held by a file lock.

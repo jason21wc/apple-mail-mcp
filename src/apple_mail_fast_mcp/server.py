@@ -3352,6 +3352,7 @@ async def preview_transfer_by_list(
     account: str,
     list_file: str,
     read_status: bool | None = None,
+    keep_source_label: bool = False,
 ) -> dict[str, Any]:
     """Check a list of messages to file from a Gmail account into folders of
     another account, one destination per row. Changes nothing.
@@ -3363,7 +3364,8 @@ async def preview_transfer_by_list(
     message leave a label without being deleted); the destination must be a
     different, non-Gmail account. To move duplicates aside inside one
     account, use ``preview_move_by_list`` instead. A row whose source is
-    ``INBOX`` is archived: it leaves the inbox and stays in All Mail.
+    ``INBOX`` is archived: it leaves the inbox and stays in All Mail
+    (unless ``keep_source_label``).
 
     The list is a CSV file on this Mac with these columns (others are
     ignored): ``source_account``, ``source_mailbox``, ``uidvalidity``,
@@ -3381,13 +3383,23 @@ async def preview_transfer_by_list(
         list_file: Full path of the CSV file (``.csv``, 5 MB at most).
         read_status: Omit to keep each message's read state. ``true`` or
             ``false`` sets it on the copies. The source is never changed.
+        keep_source_label: ``true`` copies only: each copy is made and
+            checked the same way, but the source label is left on, so the
+            message is in both places and nothing in Gmail changes. Use it
+            when the messages must stay under the label, for example so
+            ``preview_add_label`` can still check their threads. The commit
+            follows this preview; there is nothing to set there. Pass it
+            again on EVERY new preview of the same list: one made without
+            it takes the label off the messages already copied. Default
+            ``false``: the label comes off once the copy is confirmed.
 
     Returns:
         ``rows``; ``to_copy`` (in the source, not yet in the destination);
         ``already_in_destination`` (the destination already holds the same
         Message-ID: commit compares the two byte for byte, allowing only one
         more line break at the very end of the copy, and, only if they
-        match, removes the label; it never copies a second one);
+        match, removes the label unless ``keep_source_label``; it never
+        copies a second one);
         ``destination_size_differs`` (how many of those report another size
         than the original: expect ``copy_differs`` for them at commit,
         except a copy exactly one line break, 2 bytes, larger; when
@@ -3438,6 +3450,7 @@ async def preview_transfer_by_list(
             account=account,
             list_file=list_path,
             read_status=read_status,
+            keep_source_label=keep_source_label,
             same_account=mail._same_account,
         )
         operation_logger.log_operation(
@@ -3447,6 +3460,7 @@ async def preview_transfer_by_list(
                 "account": account,
                 "rows": result["rows"],
                 "to_work": result["to_work"],
+                "keep_source_label": keep_source_label,
             },
             "success",
         )
@@ -3471,16 +3485,18 @@ async def commit_transfer_by_list(
     read state, unless that mailbox already holds it. The copy is then read
     back from the destination server and must equal the original byte for
     byte (one more line break at the very end of the copy is the only
-    difference accepted). Only after that is the source label removed. Nothing is deleted
-    anywhere: no delete flag, no expunge, no Trash; the original stays in
-    the Gmail account's All Mail with its other labels.
+    difference accepted). Only after that is the source label removed, or
+    left on if the preview was made with ``keep_source_label``. Nothing is
+    deleted anywhere: no delete flag, no expunge, no Trash; the original
+    stays in the Gmail account's All Mail with its other labels.
 
     Each call works for about 20 seconds and then returns; when ``outcome``
     is ``"more"``, call again with the same ``preview_id`` until it is
     ``"complete"``. A message over 5 MB is handled in a call of its own. If
     a call errors or times out, do not assume nothing happened: preview
-    again and compare. Running the same list again is safe: a message
-    already in its destination is not copied a second time.
+    again (with ``keep_source_label`` again, if it was set) and compare.
+    Running the same list again is safe: a message already in its
+    destination is not copied a second time.
 
     Args:
         preview_id: From ``preview_transfer_by_list``. Valid for 15 minutes,
@@ -3497,8 +3513,11 @@ async def commit_transfer_by_list(
           (``accepted_with_trailing_line_break`` counts messages whose
           copy is the original plus exactly one more line break at the
           end; they are treated as identical.)
+        - ``copied_label_kept``: copied and confirmed identical, label left
+          on as asked. Given only for a ``keep_source_label`` preview, where
+          it takes the place of ``transferred``.
         - ``already_in_destination``: an identical copy was already there;
-          label removed, nothing copied.
+          nothing copied, label removed (or left on if so asked).
         - ``copied_label_not_removed``: the copy is confirmed but the label
           could not be removed. The message is in both places; run the list
           again later.
@@ -3511,9 +3530,9 @@ async def commit_transfer_by_list(
           ended there. A label is only removed after a confirmed copy.
           Preview again to see where it stands.
 
-        ``needs_attention`` lists every message not in the first two states,
-        with ``source_mailbox``, ``uid``, ``dest_mailbox``, ``state`` and
-        ``detail``. ``stopped_by_error`` is present when an error ended the
+        ``needs_attention`` lists every message not in the first three
+        states, with ``source_mailbox``, ``uid``, ``dest_mailbox``, ``state``
+        and ``detail``. ``stopped_by_error`` is present when an error ended the
         call after some messages were handled: the counts are still true;
         call again. An answer with ``success`` false means no message was
         copied and no label was removed by that call (``nothing_changed``).
@@ -3554,6 +3573,8 @@ async def commit_transfer_by_list(
                     "account": entry.account,
                     "worked": result["worked"],
                     "transferred": result["transferred"],
+                    "keep_source_label": entry.keep_source_label,
+                    "copied_label_kept": result.get(list_transfers.COPIED, 0),
                     "remaining": result["remaining"],
                     "outcome": result["outcome"],
                 },

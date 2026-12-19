@@ -14,6 +14,9 @@ it goes to. Nothing in the file is taken on trust. For each row, on its own:
 4. Only then is the source label taken off the original. On Gmail that
    leaves the message in All Mail with its other labels.
 
+With ``keep_source_label`` step 4 is left out: the source is only read, and
+the message ends up in both places on purpose.
+
 Mail.app takes no part: the copy goes from one server to the other, so its
 result is known when the call returns. Nothing is deleted anywhere: no
 delete flag, no expunge, no Trash. The worst outcome is a copy in the
@@ -99,6 +102,8 @@ REASONS = (
 )
 
 TRANSFERRED = "transferred"
+COPIED = "copied_label_kept"
+"""``TRANSFERRED`` for a copy-only run. Reported only by one."""
 ALREADY = "already_in_destination"
 LABEL_NOT_REMOVED = "copied_label_not_removed"
 COPY_DIFFERS = "copy_differs"
@@ -386,6 +391,8 @@ class Entry:
     pending: list[Item]
     total: int
     created: float
+    # Copy only: the source label stays on.
+    keep_source_label: bool = False
 
 
 class Store:
@@ -411,7 +418,8 @@ class Store:
             if held is None or held[1] <= self._clock():
                 self._entries.pop(preview_id, None)
                 raise qm.PreviewNotFoundError(
-                    "preview not found or expired; run preview_transfer_by_list again"
+                    "preview not found or expired; run preview_transfer_by_list "
+                    "again with the same arguments, keep_source_label included"
                 )
             return held[0]
 
@@ -548,6 +556,7 @@ def preview(
     account: str,
     list_file: Path | str,
     read_status: bool | None = None,
+    keep_source_label: bool = False,
     same_account: Callable[[str, str], bool] | None = None,
     time_budget: float = TIME_BUDGET_SECONDS,
     clock: Callable[[], float] = time.monotonic,
@@ -576,8 +585,10 @@ def preview(
             continue
         break
     unreached.extend(more_unreached)
-    # Worked in the order of the list, one source mailbox at a time.
-    items.sort(key=lambda item: item.row.line)
+    # Worked in the order of the list, one source mailbox at a time. In a
+    # copy-only run finished rows stay in the list for good, so a run that is
+    # started again first does what is still missing.
+    items.sort(key=lambda item: (keep_source_label and item.already, item.row.line))
 
     preview_id: str | None = None
     if items:
@@ -586,7 +597,7 @@ def preview(
             source_identity=_identity(source),
             destination_identity=_identity(destination),
             read_status=read_status, pending=items, total=len(items),
-            created=clock(),
+            created=clock(), keep_source_label=keep_source_label,
         ))
     already = sum(1 for item in items if item.already)
     result: dict[str, Any] = {
@@ -602,6 +613,8 @@ def preview(
         "preview_id": preview_id,
         "expires_in_seconds": int(PREVIEW_TTL_SECONDS) if preview_id else 0,
     }
+    if keep_source_label:
+        result["keep_source_label"] = True
     if missing:
         result["missing_destination_mailboxes"] = sorted(missing)[:UID_LIST_LIMIT]
     result.update(_size_gaps(items))
@@ -808,7 +821,7 @@ def _remove_label(src: Any, item: Item, all_mail: str) -> str:
 
 def _transfer(
     src: Any, dst: Any, item: Item, data: dict[bytes, Any], all_mail: str,
-    read_status: bool | None,
+    read_status: bool | None, keep_source_label: bool = False,
 ) -> dict[str, Any]:
     """File one message. ``data`` is what the source just said about it.
 
@@ -859,6 +872,9 @@ def _transfer(
         return done(problem, detail)
     out["appended"] = appended
     out["bytes"] = len(raw)
+
+    if keep_source_label:
+        return done(COPIED if out.pop("appended") else ALREADY)
 
     # The copy is confirmed. Only now is the original touched.
     try:
@@ -990,7 +1006,8 @@ def _work(
                 try:
                     src.select_folder(item.row.mailbox, readonly=True)
                     outcome = _transfer(
-                        src, dst, item, state, all_mail, entry.read_status
+                        src, dst, item, state, all_mail, entry.read_status,
+                        entry.keep_source_label,
                     )
                     held = outcome.pop("_cause", None)
                     cause = held if isinstance(held, Exception) else None
@@ -1036,6 +1053,8 @@ def _receipt(
     }
     if outcome.get("trailing_line_break"):
         record["trailing_line_break"] = True
+    if entry.keep_source_label:
+        record["keep_source_label"] = True
     # The mail has already changed; a receipt that cannot be written must
     # not turn that into an error.
     with contextlib.suppress(OSError):
@@ -1057,13 +1076,18 @@ def _report(
         "total": entry.total,
         **{state: counts.get(state, 0) for state in STATES},
     }
-    attention = [o for o in outcomes if o["state"] not in (TRANSFERRED, ALREADY)]
+    if entry.keep_source_label:
+        result["keep_source_label"] = True
+        result[COPIED] = counts.get(COPIED, 0)
+    attention = [
+        o for o in outcomes if o["state"] not in (TRANSFERRED, COPIED, ALREADY)
+    ]
     if attention:
         result["needs_attention"] = attention[:UID_LIST_LIMIT]
     extra = sum(
         1 for o in outcomes
         if o.get("trailing_line_break")
-        and o["state"] in (TRANSFERRED, ALREADY, LABEL_NOT_REMOVED)
+        and o["state"] in (TRANSFERRED, COPIED, ALREADY, LABEL_NOT_REMOVED)
     )
     if extra:
         result["accepted_with_trailing_line_break"] = extra
