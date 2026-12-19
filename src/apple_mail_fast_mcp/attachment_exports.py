@@ -47,7 +47,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -679,7 +679,7 @@ def _stamp() -> str:
     the same message has a later one: that is how a rerun tells the most
     recent attempt from older ones, even seconds apart.
     """
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def _csv_uncell(text: str | None) -> str:
@@ -1521,10 +1521,10 @@ def _message_columns(fields: dict[str, Any]) -> dict[str, Any]:
     if when is not None and when.tzinfo is not None:
         # In UTC, so the same moment is the same text whichever offset the
         # server happens to report it in: a rerun matches rows by this.
-        when = when.astimezone(timezone.utc)
+        when = when.astimezone(UTC)
     sent = fields.get("sent_at")
     if sent is not None and sent.tzinfo is not None:
-        sent = sent.astimezone(timezone.utc)
+        sent = sent.astimezone(UTC)
     return {
         # The Date header, chosen by the sender, in UTC when it named a
         # zone. With the size it makes two messages that only share a

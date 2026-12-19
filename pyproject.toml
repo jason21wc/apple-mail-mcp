@@ -95,13 +95,10 @@ exclude_lines = [
 
 [tool.black]
 line-length = 100
-target-version = ["py310", "py311", "py312", "py313"]
 
 [tool.ruff]
 line-length = 100
-# Style rules only, not the Python we run (.python-version sets that). Kept at
-# upstream's value so lint does not rewrite shared code and cause merge conflicts.
-target-version = "py310"
+# No target-version: ruff takes it from requires-python above.
 
 [tool.ruff.lint]
 select = [

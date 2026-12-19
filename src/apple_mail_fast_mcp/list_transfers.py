@@ -43,7 +43,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email.parser import BytesHeaderParser
 from pathlib import Path
 from typing import Any
@@ -1021,7 +1021,7 @@ def _receipt(
         return
     record = {
         "tool": "transfer_by_list",
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
         "source": list(entry.source_identity),
         "destination": list(entry.destination_identity),
         "source_mailbox": item.row.mailbox,

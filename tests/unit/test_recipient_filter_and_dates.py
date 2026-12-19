@@ -10,7 +10,7 @@ preview of that range disagreed by a day at the edges.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -32,7 +32,7 @@ from tests.unit.test_attachment_exports import (
 )
 
 OWEN = "owen@uscanrealestate.com"
-UTC = timezone.utc
+UTC = UTC
 DENVER = timezone(timedelta(hours=-7))
 
 

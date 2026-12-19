@@ -4,7 +4,7 @@ import logging
 import smtplib
 import time
 import warnings
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -7670,13 +7670,13 @@ class TestReceivedWithinHours:
     ) -> None:
         """IMAP path returns day-granular SINCE results; the cutoff_dt
         post-filter trims to hour precision."""
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
 
         from apple_mail_fast_mcp import mail_connector
         from apple_mail_fast_mcp.mail_connector import AppleMailConnector
 
         # Use a fixed UTC "now" for determinism. Cutoff = now - 6h.
-        now_utc = datetime(2026, 5, 25, 14, 0, 0, tzinfo=timezone.utc)
+        now_utc = datetime(2026, 5, 25, 14, 0, 0, tzinfo=UTC)
         monkeypatch.setattr(mail_connector, "_now", lambda: now_utc)
 
         connector = AppleMailConnector()
@@ -7752,11 +7752,11 @@ class TestReceivedWithinHours:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The _now() module helper exists and can be monkeypatched in tests."""
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         from apple_mail_fast_mcp import mail_connector
 
-        fixed = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        fixed = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
         monkeypatch.setattr(mail_connector, "_now", lambda: fixed)
         assert mail_connector._now() == fixed
 

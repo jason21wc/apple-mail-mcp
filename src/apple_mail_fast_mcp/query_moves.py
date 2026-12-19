@@ -46,7 +46,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -931,7 +931,7 @@ def _keep_holds(client: Any, record: dict[str, Any], present: list[int]) -> bool
 
 
 def _utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _record_age(record: dict[str, Any]) -> float:
@@ -1492,7 +1492,7 @@ def _receipt(
     outcome: str,
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "at": datetime.now(UTC).isoformat(timespec="seconds"),
         "preview_id": preview_id,
         "account": entry.account,
         "source_mailbox": entry.source_mailbox,

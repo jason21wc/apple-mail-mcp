@@ -14,6 +14,7 @@ Run with: MAIL_TEST_MODE=true MAIL_TEST_ACCOUNT=TestAccount pytest --run-integra
 
 import statistics
 import time
+from datetime import UTC
 from pathlib import Path
 from typing import Any
 
@@ -739,7 +740,7 @@ class TestMailIntegration:
         verifies the file bytes match exactly. Skips without IMAP.
         """
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.message import EmailMessage
         from email.utils import format_datetime
 
@@ -770,7 +771,7 @@ class TestMailIntegration:
             m["From"] = "sender@apple-mail-fast-mcp-test.invalid"
             m["To"] = "rcpt@apple-mail-fast-mcp-test.invalid"
             m["Subject"] = "AMM #371 save_attachments fast path"
-            m["Date"] = format_datetime(datetime.now(tz=timezone.utc))
+            m["Date"] = format_datetime(datetime.now(tz=UTC))
             m["Message-ID"] = f"<{msg_id_local}>"
             m.set_content("body")
             m.add_attachment(
@@ -1210,7 +1211,7 @@ class TestDraftsLifecycleIntegration:
         the real IMAP SEARCH/FETCH boundary the unit tests mock out.
         """
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from apple_mail_fast_mcp.exceptions import MailMessageNotFoundError
@@ -1227,7 +1228,7 @@ class TestDraftsLifecycleIntegration:
 
         assert connector.create_mailbox(account=test_account, name=src)
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -1271,7 +1272,7 @@ class TestDraftsLifecycleIntegration:
         """
         import time as _time
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         self._skip_without_keychain(connector, test_account)
@@ -1283,7 +1284,7 @@ class TestDraftsLifecycleIntegration:
         assert connector.create_mailbox(account=test_account, name=src)
         draft_id = ""
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: Ada Original <ada@apple-mail-fast-mcp-test.invalid>\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -1573,7 +1574,7 @@ class TestDraftsLifecycleIntegration:
         IMAP. Mail.app's mailbox view lags IMAP server changes; the
         truth lives on the server."""
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -1595,7 +1596,7 @@ class TestDraftsLifecycleIntegration:
         try:
             # APPEND a synthetic message into source via direct IMAP — this
             # gives us a known Message-ID without going through Mail.app.
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -1659,7 +1660,7 @@ class TestDraftsLifecycleIntegration:
         Skips on non-Gmail accounts — the bug and its fix are Gmail-specific.
         """
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -1681,7 +1682,7 @@ class TestDraftsLifecycleIntegration:
         assert connector.create_mailbox(account=test_account, name=dst)
 
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -1753,7 +1754,7 @@ class TestDraftsLifecycleIntegration:
         Mail.app's mailbox view lags IMAP server changes; the truth
         lives on the server, so verification uses a direct IMAPClient."""
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -1773,7 +1774,7 @@ class TestDraftsLifecycleIntegration:
         try:
             # APPEND a synthetic message into source via direct IMAP so
             # we have a known Message-ID without going through Mail.app.
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -1869,7 +1870,7 @@ class TestDraftsLifecycleIntegration:
         Mail.app's mailbox view lags IMAP server changes; verification
         uses a direct IMAPClient against the source mailbox."""
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -1889,7 +1890,7 @@ class TestDraftsLifecycleIntegration:
         try:
             # APPEND a synthetic message into source via direct IMAP
             # explicitly without \Seen.
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -1970,7 +1971,7 @@ class TestDraftsLifecycleIntegration:
         direct IMAP that the flag was set, then flip to unflagged and
         verify it was cleared."""
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -1988,7 +1989,7 @@ class TestDraftsLifecycleIntegration:
         assert connector.create_mailbox(account=test_account, name=src)
 
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -2070,7 +2071,7 @@ class TestDraftsLifecycleIntegration:
         thing unit tests with a mocked client can't verify), and that both
         ids are found in one round-trip."""
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -2088,7 +2089,7 @@ class TestDraftsLifecycleIntegration:
 
         assert connector.create_mailbox(account=test_account, name=src)
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             append_client = IMAPClient(host, port=port, ssl=True, timeout=30)
             append_client.login(email, pw)
             try:
@@ -2142,7 +2143,7 @@ class TestDraftsLifecycleIntegration:
         Cost should be sub-second per mailbox per #147's probe (the
         `message id of msg` direct-property read is cheap)."""
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -2160,7 +2161,7 @@ class TestDraftsLifecycleIntegration:
         assert connector.create_mailbox(account=test_account, name=src)
 
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"
@@ -2240,7 +2241,7 @@ class TestDraftsLifecycleIntegration:
         """
         import time as _time
         import uuid as _uuid
-        from datetime import datetime, timezone
+        from datetime import datetime
         from email.utils import format_datetime
 
         from imapclient import IMAPClient
@@ -2257,7 +2258,7 @@ class TestDraftsLifecycleIntegration:
 
         assert connector.create_mailbox(account=test_account, name=src)
         try:
-            now = format_datetime(datetime.now(tz=timezone.utc))
+            now = format_datetime(datetime.now(tz=UTC))
             raw = (
                 f"From: sender@apple-mail-fast-mcp-test.invalid\r\n"
                 f"To: rcpt@apple-mail-fast-mcp-test.invalid\r\n"

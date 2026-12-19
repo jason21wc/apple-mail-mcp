@@ -304,8 +304,9 @@ An attachment retrieval, end to end:
 Python 3.14+, FastMCP, `osascript` (system), stdlib `imaplib`/`smtplib`.
 `.python-version` is the one place that sets the Python version; the server,
 local checks and GitHub workflows all read it through uv. `requires-python`
-matches it, so an older interpreter is refused. Upstream still supports 3.10:
-keep shared code compatible with it.
+matches it, so an older interpreter is refused, and ruff and mypy follow it too.
+Upstream still supports 3.10, so code offered upstream must first be made to run
+there (for example, `datetime.UTC` needs 3.11).
 Locked in `uv.lock`; audited by a weekly `dependency-audit.yml` workflow that is
 expected to stay green — see `_ai-context/OPERATIONS.md`.
 
