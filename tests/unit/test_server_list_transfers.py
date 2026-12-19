@@ -112,6 +112,24 @@ class TestCommitTool:
         assert len(world.icloud.boxes[FILED]) == 2
         assert world.gmail.boxes[LABEL] == {}
 
+    async def test_copy_only_is_set_at_the_preview_and_followed_by_the_commit(
+        self, world: World, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        logged: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            server.operation_logger, "log_operation",
+            lambda _op, params, _result: logged.append(params),
+        )
+        preview = await _preview(world, keep_source_label=True)
+        out = await server.commit_transfer_by_list(preview["preview_id"], max_count=10)
+        assert preview["keep_source_label"] is True
+        assert (out["copied_label_kept"], out["transferred"]) == (2, 0)
+        assert len(world.icloud.boxes[FILED]) == 2
+        assert len(world.gmail.boxes[LABEL]) == 2
+        assert world.gmail.writes == []
+        assert [entry["keep_source_label"] for entry in logged] == [True, True]
+        assert logged[1]["copied_label_kept"] == 2
+
     async def test_receipts_go_beside_the_other_bulk_tools(
         self, world: World, tmp_path: Path
     ) -> None:

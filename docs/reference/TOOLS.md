@@ -1277,7 +1277,7 @@ Use it with `commit_transfer_by_list` to file listed messages out of a Gmail lab
 | Column | Meaning |
 |--------|---------|
 | `source_account` | The Gmail account. Must be the call's `source_account` (name or UUID) |
-| `source_mailbox` | The label the message is under. `INBOX` is accepted: the message is archived (leaves the inbox, stays in All Mail) |
+| `source_mailbox` | The label the message is under. `INBOX` is accepted: the message is archived (leaves the inbox, stays in All Mail), unless `keep_source_label` |
 | `uidvalidity` | The mailbox's UIDVALIDITY when the list was made |
 | `uid` | The message's uid in `source_mailbox` |
 | `message_id` | Its Message-ID. The live message must carry it |
@@ -1296,6 +1296,7 @@ The whole file is refused (`validation_error`, naming the line) when it is badly
 | `account` | string | Yes | - | The account they are filed into (name or UUID) |
 | `list_file` | string | Yes | - | Full path of the CSV file |
 | `read_status` | boolean | No | keep | Omit to keep each message's read state. `true` or `false` sets it on the copies. The source's read state is never changed |
+| `keep_source_label` | boolean | No | `false` | `true` copies only: each copy is made and compared the same way, but the source label stays on, so the message is in both places and nothing in Gmail changes. The commit follows the preview; it has no setting of its own. **Pass it again on every new preview of the same list:** a preview made without it takes the label off the messages already copied |
 
 **Returns:**
 
@@ -1318,13 +1319,14 @@ The whole file is refused (`validation_error`, naming the line) when it is badly
 ```
 
 - `to_copy`: in the source, not yet in the destination.
-- `already_in_destination`: the destination already holds the same Message-ID. The commit compares the two byte for byte and, only if they match, removes the label. It never copies a second one. One difference is accepted: a copy that is the original followed by exactly one more line break (CRLF) at the very end.
+- `already_in_destination`: the destination already holds the same Message-ID. The commit compares the two byte for byte and, only if they match, removes the label (unless `keep_source_label`). It never copies a second one. One difference is accepted: a copy that is the original followed by exactly one more line break (CRLF) at the very end.
 - `destination_size_differs`: how many of those report another size than the original. Reported sizes are not proof either way, so they are held; expect `copy_differs` for them at commit, with nothing copied or removed, unless the only difference is one more line break at the very end (a gap of exactly 2).
 - `destination_size_gaps` (present when any differ, up to 200 rows): per row, `source_size`, `destination_sizes` and `gap` in bytes (the destination's size minus the source's, for the copy closest in size). `destination_size_gap_summary` gives the spread: how many destination copies are smaller and larger, the smallest, median and largest gap, the largest gap as a percentage of its original, and `one_line_break_larger` (how many are exactly 2 bytes larger). A few bytes points at headers or line endings; a copy smaller by kilobytes or more points at lost content.
 - A connection that dies while the preview reads is replaced and the preview read again, once, before `imap_error` is returned.
 - `left_out` reasons: `stale` (the uid is gone, marked deleted, or now a different message), `size_unknown`, `too_large` (over 25 MB: file those by hand), `no_gmail_id`, `id_not_searchable` (the Message-ID header is not written as `<id>`, or holds characters an IMAP search cannot carry; the destination could not be searched for it afterwards, so a repeat run could copy it twice: file it by hand), `destination_missing` (mailboxes are never created).
 - `rows_not_reached`: time ran out (about 20 seconds) before these were checked. Commit what is held, then preview again; they are not known to fail.
 - The preview is held in memory for 15 minutes. A server restart drops it; preview again.
+- `keep_source_label: true` is present only in a copy-only run. Such a run works the rows still to copy first: finished rows keep their label, so they stay in the list, and a run that is started again would otherwise compare all of them once more before reaching the rest. For the same reason, if `rows_not_reached` stays above zero from one copy-only preview to the next, split the list into smaller files.
 
 **Error Types:** `validation_error`, `unsupported_account`, `selection_stale` (a source mailbox's UIDVALIDITY is not the list's), `imap_required` (with `setup_command` when an account has no stored IMAP password), `account_not_found`, `imap_error`.
 
@@ -1340,12 +1342,12 @@ File the messages a `preview_transfer_by_list` result is holding. Fork-local.
 2. Its bytes are fetched without marking it read. They must carry the row's Message-ID.
 3. The destination mailbox is searched for that Message-ID now. If it is not there, the message is appended with its received date, flagged state and read state.
 4. The copy is read back from the destination server and must equal the original byte for byte (length and SHA-256). Sizes reported by the two servers are not relied on. A copy that holds every byte of the original followed by exactly one more CRLF is also accepted, because some servers and mail programs add one when they store a message; the answer counts these under `accepted_with_trailing_line_break` and each one's receipt says `trailing_line_break`. Nothing else is accepted: not a bare line feed, not two line breaks, not spaces.
-5. Only then is the label removed: the message is found in All Mail by its Gmail id and that one label is taken off.
-6. A line is appended to `~/.apple_mail_mcp/query_move_receipts.jsonl` with both logins, both mailboxes, the uid, the Gmail id, the Message-ID, the destination uid, the size and the state. With the Gmail id, putting a label back is one step.
+5. Only then is the label removed: the message is found in All Mail by its Gmail id and that one label is taken off. If the preview was made with `keep_source_label`, this step is left out: Gmail is only read, never opened for writing.
+6. A line is appended to `~/.apple_mail_mcp/query_move_receipts.jsonl` with both logins, both mailboxes, the uid, the Gmail id, the Message-ID, the destination uid, the size and the state (and `keep_source_label` in a copy-only run). With the Gmail id, putting a label back is one step.
 
 **Nothing is deleted anywhere.** No delete flag, no expunge, no Trash. The original stays in the Gmail account's All Mail with its other labels. The worst case is a confirmed copy in the destination with the label still on the original, and it is reported.
 
-**Running the same list again is safe.** There is no journal: every step is worked out again from the two servers, and a message already in its destination is not copied a second time. One transfer at a time runs into a destination account, across server processes; a second call gets `commit_in_progress`.
+**Running the same list again is safe.** There is no journal: every step is worked out again from the two servers, and a message already in its destination is not copied a second time. A copy-only list must be previewed with `keep_source_label` again each time, or the labels come off. One transfer at a time runs into a destination account, across server processes; a second call gets `commit_in_progress`.
 
 Each call works for about 20 seconds; call again with the same `preview_id` until `outcome` is `"complete"`. A message over 5 MB is handled in a call of its own.
 
@@ -1382,7 +1384,8 @@ Each call works for about 20 seconds; call again with the same `preview_id` unti
 | State | What happened | What to do |
 |-------|---------------|------------|
 | `transferred` | Copied, confirmed identical, label removed | Nothing |
-| `already_in_destination` | An identical copy was already there; label removed, nothing copied | Nothing |
+| `copied_label_kept` | Copied, confirmed identical, label left on as asked. Given only in a `keep_source_label` run, in place of `transferred` | Nothing |
+| `already_in_destination` | An identical copy was already there; nothing copied, label removed (left on in a `keep_source_label` run) | Nothing |
 | `copied_label_not_removed` | The copy is confirmed; the label could not be removed | Run the list again later |
 | `copy_differs` | The copy read back is not identical. The original is untouched | Look at the copy by hand. A repeat run does not copy again |
 | `skipped` | Changed since the preview. Untouched | Check the row |
@@ -1390,7 +1393,7 @@ Each call works for about 20 seconds; call again with the same `preview_id` unti
 
 **Limits.**
 
-- Not run against live servers yet. Three things are assumed and are settled by a first small run: that the destination stores an appended message byte for byte (if not, every row comes back `copy_differs` with the originals untouched), that its search shows an appended message at once, and that Gmail keeps a message in All Mail when its last label is removed.
+- Run live from Gmail to iCloud (2026-12-09), not to any other destination. A server that does not store an appended message byte for byte gives `copy_differs` for every row, with the originals untouched: try a few rows first. `keep_source_label` has not been committed live yet.
 - If an append's reply is lost and the destination's search does not show the message yet, a repeat run could add a second copy. Never a loss.
 - A message that takes longer to fetch or append than the connection allows is reported `unknown`, never half-filed.
 - If a call errors or times out, do not assume nothing happened: preview again and compare.

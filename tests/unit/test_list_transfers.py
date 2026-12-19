@@ -9,6 +9,7 @@ makes a second copy.
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 from collections.abc import Iterator
 from datetime import datetime
@@ -977,11 +978,148 @@ class TestCommit:
         assert world.icloud.writes == []
 
     def test_receipt_names_both_ends(self, world: World) -> None:
-        import json
-
         world.add(11, "a@x")
         world.run()
         record = json.loads(world.receipts.read_text().splitlines()[0])
         assert record["tool"] == "transfer_by_list"
         assert (record["uid"], record["gmail_id"], record["dest_uid"]) == (11, 9011, 101)
         assert (record["state"], record["dest_mailbox"]) == ("transferred", FILED)
+
+
+# ---------------------------------------------------------------- copy only
+
+
+class TestKeepSourceLabel:
+    """``keep_source_label``: the same proven copy, and Gmail left as it is."""
+
+    def test_copies_and_leaves_the_label(self, world: World) -> None:
+        raw = world.add(11, "a@x").raw
+
+        out = world.run(keep_source_label=True)
+
+        assert world.filed() == [raw]
+        assert set(world.gmail.boxes[LABEL]) == {11}
+        assert (out["copied_label_kept"], out["transferred"]) == (1, 0)
+        assert out["outcome"] == "complete"
+        assert "needs_attention" not in out
+
+    def test_gmail_is_never_written_to_or_opened_for_writing(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.add(12, "b@x")
+        world.icloud.boxes[FILED][5] = Message(_raw("b@x"))
+
+        world.run(keep_source_label=True)
+
+        assert world.gmail.writes == []
+        assert all(readonly for _name, readonly in world.gmail.selects)
+
+    def test_identical_copy_already_there_keeps_the_label(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.icloud.boxes[FILED][5] = Message(_raw("a@x"))
+
+        out = world.run(keep_source_label=True)
+
+        assert out["already_in_destination"] == 1
+        assert len(world.filed()) == 1
+        assert set(world.gmail.boxes[LABEL]) == {11}
+
+    def test_copy_is_still_compared_byte_for_byte(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.icloud.mangle = True
+
+        out = world.run(keep_source_label=True)
+
+        assert (out["copy_differs"], out["copied_label_kept"]) == (1, 0)
+        assert out["needs_attention"][0]["state"] == "copy_differs"
+
+    def test_repeat_run_makes_no_second_copy(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.run(keep_source_label=True)
+
+        out = world.run(keep_source_label=True)
+
+        assert (out["already_in_destination"], len(world.filed())) == (1, 1)
+
+    def test_rows_still_to_copy_come_before_those_already_there(
+        self, world: World
+    ) -> None:
+        # The label stays, so a list started again still holds every row
+        # already done. Reading those again first would hold up the rest.
+        world.add(11, "a@x")
+        world.add(12, "b@x")
+        world.icloud.boxes[FILED][5] = Message(_raw("a@x"))
+        ticks = iter([0.0, 100.0])
+
+        pid = world.preview(keep_source_label=True)["preview_id"]
+        out = world.commit(pid, clock=lambda: next(ticks, 100.0))
+
+        assert (out["copied_label_kept"], out["remaining"]) == (1, 1)
+
+    def test_default_run_keeps_the_order_of_the_list(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.add(12, "b@x")
+        world.icloud.boxes[FILED][5] = Message(_raw("a@x"))
+        ticks = iter([0.0, 100.0])
+
+        pid = world.preview()["preview_id"]
+        out = world.commit(pid, clock=lambda: next(ticks, 100.0))
+
+        assert (out["already_in_destination"], out["transferred"]) == (1, 0)
+
+    def test_append_that_landed_without_an_answer_is_not_repeated(
+        self, world: World
+    ) -> None:
+        raw = world.add(11, "a@x").raw
+        world.icloud.fail_once["append"] = OSError("timed out")
+        first = world.run(keep_source_label=True)
+        world.icloud.boxes[FILED][5] = Message(raw)  # it had landed
+
+        second = world.run(keep_source_label=True)
+
+        assert (first["unknown"], second["already_in_destination"]) == (1, 1)
+        assert len(world.filed()) == 1
+        assert world.gmail.writes == []
+
+    def test_an_expired_preview_says_to_set_it_again(self, world: World) -> None:
+        with pytest.raises(qm.PreviewNotFoundError, match="keep_source_label"):
+            world.commit("nope")
+
+    def test_a_later_run_without_it_takes_the_label_off(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.run(keep_source_label=True)
+
+        out = world.run()
+
+        assert out["already_in_destination"] == 1
+        assert world.gmail.boxes[LABEL] == {}
+        assert len(world.filed()) == 1
+
+    def test_line_break_copy_is_counted(self, world: World) -> None:
+        world.add(11, "a@x")
+        world.icloud.append_adds_line_break = True
+        out = world.run(keep_source_label=True)
+        assert out["copied_label_kept"] == 1
+        assert out["accepted_with_trailing_line_break"] == 1
+
+    def test_both_answers_and_the_receipt_say_so(self, world: World) -> None:
+        world.add(11, "a@x")
+
+        preview = world.preview(keep_source_label=True)
+        out = world.commit(preview["preview_id"])
+
+        assert preview["keep_source_label"] is True
+        assert out["keep_source_label"] is True
+        receipt = json.loads(world.receipts.read_text())
+        assert receipt["state"] == "copied_label_kept"
+        assert receipt["keep_source_label"] is True
+
+    def test_default_answers_and_receipt_are_as_before(self, world: World) -> None:
+        world.add(11, "a@x")
+
+        preview = world.preview()
+        out = world.commit(preview["preview_id"])
+
+        assert world.gmail.boxes[LABEL] == {}
+        for answer in (preview, out, json.loads(world.receipts.read_text())):
+            assert "keep_source_label" not in answer
+            assert "copied_label_kept" not in answer

@@ -115,16 +115,18 @@ appended to its destination mailbox with its received date, flag and
 read state, unless that mailbox already holds it. The copy is then read
 back from the destination server and must equal the original byte for
 byte (one more line break at the very end of the copy is the only
-difference accepted). Only after that is the source label removed. Nothing is deleted
-anywhere: no delete flag, no expunge, no Trash; the original stays in
-the Gmail account's All Mail with its other labels.
+difference accepted). Only after that is the source label removed, or
+left on if the preview was made with ``keep_source_label``. Nothing is
+deleted anywhere: no delete flag, no expunge, no Trash; the original
+stays in the Gmail account's All Mail with its other labels.
 
 Each call works for about 20 seconds and then returns; when ``outcome``
 is ``"more"``, call again with the same ``preview_id`` until it is
 ``"complete"``. A message over 5 MB is handled in a call of its own. If
 a call errors or times out, do not assume nothing happened: preview
-again and compare. Running the same list again is safe: a message
-already in its destination is not copied a second time.
+again (with ``keep_source_label`` again, if it was set) and compare.
+Running the same list again is safe: a message already in its
+destination is not copied a second time.
 
 **Parameters:**
 
@@ -658,7 +660,8 @@ the message. The source must be a Gmail account (only there can a
 message leave a label without being deleted); the destination must be a
 different, non-Gmail account. To move duplicates aside inside one
 account, use ``preview_move_by_list`` instead. A row whose source is
-``INBOX`` is archived: it leaves the inbox and stays in All Mail.
+``INBOX`` is archived: it leaves the inbox and stays in All Mail
+(unless ``keep_source_label``).
 
 The list is a CSV file on this Mac with these columns (others are
 ignored): ``source_account``, ``source_mailbox``, ``uidvalidity``,
@@ -676,6 +679,7 @@ or a destination that is Drafts, Trash or Junk. Up to 2,000 rows.
 - `account` (string, required): The account they are filed into (name or UUID).
 - `list_file` (string, required): Full path of the CSV file (``.csv``, 5 MB at most).
 - `read_status` (boolean, optional): Omit to keep each message's read state. ``true`` or ``false`` sets it on the copies. The source is never changed.
+- `keep_source_label` (boolean, optional) (default: False): ``true`` copies only: each copy is made and checked the same way, but the source label is left on, so the message is in both places and nothing in Gmail changes. Use it when the messages must stay under the label, for example so ``preview_add_label`` can still check their threads. The commit follows this preview; there is nothing to set there. Pass it again on EVERY new preview of the same list: one made without it takes the label off the messages already copied. Default ``false``: the label comes off once the copy is confirmed.
 
 ### render_template
 
