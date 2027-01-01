@@ -92,6 +92,9 @@ from .utils import (
 # surface to the caller as a validation_error with no fallback; routing it
 # here means a Korean/CJK keyword search degrades gracefully to AppleScript
 # instead of failing outright.
+#
+# MailDraftSaveOutcomeUnknownError must stay out: the draft may already be
+# saved, and saving it through Mail as well could leave two (fork-local).
 _IMAP_FALLBACK_EXCS: tuple[type[Exception], ...] = (
     MailKeychainEntryNotFoundError,
     MailKeychainAccessDeniedError,
@@ -142,6 +145,8 @@ def _degraded_reason_for(exc: Exception) -> str:
 # they are caller/config errors that must surface. MailSafetyError is also
 # excluded on purpose: a test-mode reserved-domain violation must HARD-FAIL,
 # never fall back to an equally-unsafe AppleScript send (#322/#175).
+# MailSendOutcomeUnknownError must stay out as well: the message may already
+# be delivered, and a second route could deliver it twice (fork-local).
 _SMTP_FALLBACK_EXCS: tuple[type[Exception], ...] = (
     MailKeychainEntryNotFoundError,
     MailKeychainAccessDeniedError,

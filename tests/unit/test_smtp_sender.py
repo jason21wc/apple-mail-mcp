@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from apple_mail_fast_mcp.exceptions import MailSendOutcomeUnknownError
 from apple_mail_fast_mcp.smtp_sender import SmtpSender
 
 
@@ -278,3 +279,74 @@ def test_all_recipients_refused_propagates():
             SmtpSender("smtp.example.com", 587, "login@example.com", "pw").send(
                 _raw_with_bcc(), ["alice@example.net"]
             )
+
+
+# Every way the reply to a handed-over message can go missing. None of them
+# says whether the server kept the message.
+LOST_REPLIES = [
+    smtplib.SMTPServerDisconnected("Connection unexpectedly closed"),
+    TimeoutError("timed out"),
+    ConnectionResetError("reset by peer"),
+    smtplib.SMTPResponseException(500, b"Line too long."),
+    # smtplib reports a reply it cannot parse as code -1.
+    smtplib.SMTPDataError(-1, b"garbled"),
+]
+
+
+@pytest.mark.parametrize("port", [465, 587])
+@pytest.mark.parametrize("quit_fails", [False, True])
+@pytest.mark.parametrize("lost", LOST_REPLIES, ids=lambda e: type(e).__name__)
+def test_lost_reply_is_unknown_not_a_failure(port, quit_fails, lost):
+    """The error must not be one the caller answers by sending again, even
+    when closing the session then fails with an error that is."""
+    cls = "SMTP_SSL" if port == 465 else "SMTP"
+    with patch(f"apple_mail_fast_mcp.smtp_sender.smtplib.{cls}") as smtp:
+        client = smtp.return_value.__enter__.return_value
+        client.send_message.side_effect = lost
+        if quit_fails:
+            smtp.return_value.__exit__.side_effect = smtplib.SMTPResponseException(421, b"bye")
+        with pytest.raises(MailSendOutcomeUnknownError) as caught:
+            SmtpSender("smtp.example.com", port, "login@example.com", "pw").send(
+                _raw_with_bcc(), ["alice@example.net"]
+            )
+    assert caught.value.__cause__ is lost
+    client.send_message.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        smtplib.SMTPSenderRefused(550, b"no", "fred@example.com"),
+        smtplib.SMTPDataError(554, b"rejected"),
+        smtplib.SMTPDataError(451, b"try later"),
+        smtplib.SMTPNotSupportedError("SMTPUTF8 not supported"),
+        smtplib.SMTPHeloError(500, b"no helo"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_clear_refusal_still_propagates(refusal):
+    """The server said no, so nothing was sent and another route is safe."""
+    with patch("apple_mail_fast_mcp.smtp_sender.smtplib.SMTP") as smtp:
+        smtp.return_value.__enter__.return_value.send_message.side_effect = refusal
+        with pytest.raises(type(refusal)) as caught:
+            SmtpSender("smtp.example.com", 587, "login@example.com", "pw").send(
+                _raw_with_bcc(), ["alice@example.net"]
+            )
+    assert caught.value is refusal
+
+
+@pytest.mark.parametrize("step", ["connect", "starttls", "login"])
+def test_drop_before_the_message_is_handed_over_propagates(step):
+    """Nothing was handed over yet, so another route is still safe."""
+    lost = smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
+    with patch("apple_mail_fast_mcp.smtp_sender.smtplib.SMTP") as smtp:
+        client = smtp.return_value.__enter__.return_value
+        if step == "connect":
+            smtp.side_effect = lost
+        else:
+            getattr(client, step).side_effect = lost
+        with pytest.raises(smtplib.SMTPServerDisconnected):
+            SmtpSender("smtp.example.com", 587, "login@example.com", "pw").send(
+                _raw_with_bcc(), ["alice@example.net"]
+            )
+    client.send_message.assert_not_called()

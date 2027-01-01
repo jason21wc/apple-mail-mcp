@@ -3405,6 +3405,65 @@ class TestCreateDraftTool:
         assert result["error_type"] == "html_requires_imap"
 
     @pytest.mark.asyncio
+    async def test_unknown_send_outcome_has_its_own_error_type(
+        self,
+        isolated_drafts: Any,
+        mock_mail: MagicMock,
+        mock_logger: MagicMock,
+    ) -> None:
+        """The caller must be able to tell "maybe sent" from "not sent"."""
+        from apple_mail_fast_mcp.exceptions import MailSendOutcomeUnknownError
+        from apple_mail_fast_mcp.server import create_draft
+
+        mock_mail.create_draft.side_effect = MailSendOutcomeUnknownError()
+        result = await create_draft(to=["a@example.com"], subject="hi", body="x")
+        assert result["success"] is False
+        assert result["error_type"] == "send_outcome_unknown"
+        assert "may or may not have been sent" in result["error"]
+        assert "possible_draft_id" not in result
+        mock_logger.log_operation.assert_called_once_with(
+            "create_draft", {"error_type": "send_outcome_unknown"}, "unknown"
+        )
+
+    @pytest.mark.asyncio
+    async def test_saved_draft_is_reported_when_its_seed_cannot_be_stored(
+        self,
+        isolated_drafts: Any,
+        mock_mail: MagicMock,
+        mock_logger: MagicMock,
+        monkeypatch: Any,
+    ) -> None:
+        """A plain failure here would invite a retry and a second draft."""
+        from apple_mail_fast_mcp.server import create_draft
+
+        mock_mail.create_draft.return_value = {"draft_id": "1", "sent_message_id": ""}
+        store = MagicMock()
+        store.set_seed.side_effect = OSError("No space left on device")
+        monkeypatch.setattr(
+            "apple_mail_fast_mcp.server._get_draft_state_store", lambda: store
+        )
+        result = await create_draft(reply_to="160989", body="x")
+        assert result["success"] is True
+        assert result["draft_id"] == "1"
+        assert "Do not create it again" in result["warnings"][0]
+
+    @pytest.mark.asyncio
+    async def test_unknown_save_outcome_names_the_possible_draft(
+        self,
+        isolated_drafts: Any,
+        mock_mail: MagicMock,
+        mock_logger: MagicMock,
+    ) -> None:
+        from apple_mail_fast_mcp.exceptions import MailDraftSaveOutcomeUnknownError
+        from apple_mail_fast_mcp.server import create_draft
+
+        mock_mail.create_draft.side_effect = MailDraftSaveOutcomeUnknownError("abc@e.com")
+        result = await create_draft(to=["a@example.com"], subject="hi", body="x")
+        assert result["success"] is False
+        assert result["error_type"] == "draft_outcome_unknown"
+        assert result["possible_draft_id"] == "abc@e.com"
+
+    @pytest.mark.asyncio
     async def test_reply_to_routes_to_reply_seed(
         self,
         isolated_drafts: Any,
@@ -3781,6 +3840,33 @@ class TestUpdateDraftTool:
         assert kwargs["body"] == "new body"
         # Recipients preserved from existing state.
         assert kwargs["to"] == ["alice@example.com"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_outcome_keeps_and_names_the_original(
+        self,
+        isolated_drafts: Any,
+        mock_mail: MagicMock,
+        mock_logger: MagicMock,
+    ) -> None:
+        from apple_mail_fast_mcp.exceptions import MailDraftSaveOutcomeUnknownError
+        from apple_mail_fast_mcp.server import update_draft
+
+        mock_mail.get_draft_state.return_value = {
+            "from_account": "TestAccount", "content_type": "text/plain",
+            "draft_id": "160991",
+            "to": ["alice@example.com"], "cc": [], "bcc": [],
+            "subject": "hi", "body": "old",
+            "in_reply_to": "", "references": "",
+            "attachment_names": [],
+        }
+        mock_mail.create_draft.side_effect = MailDraftSaveOutcomeUnknownError("new@e.com")
+        result = await update_draft(draft_id="160991", body="new")
+        assert result["success"] is False
+        assert result["error_type"] == "draft_outcome_unknown"
+        assert result["possible_draft_id"] == "new@e.com"
+        assert result["original_draft_id"] == "160991"
+        assert "original draft was kept" in result["error"]
+        mock_mail.delete_draft.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_update_body_html_threads_for_fresh_seed(

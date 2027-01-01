@@ -1929,7 +1929,9 @@ that account has SMTP + IMAP credentials, `create_draft` now submits a clean,
 wrapper-free RFC 822 message (the same `build_draft_mime` output as the draft
 path) directly over the account's **SMTP** server, reusing the account's IMAP
 app-password (no separate SMTP credential). It falls back to the AppleScript
-send when SMTP isn't configured/reachable. In test mode (`MAIL_TEST_MODE`),
+send when SMTP isn't configured/reachable or the server refuses the message,
+but not once submission has begun and the answer was lost
+(`send_outcome_unknown`), because that could deliver it twice. In test mode (`MAIL_TEST_MODE`),
 the SMTP path re-verifies every **resolved** recipient — including reply-all
 recipients derived inside the connector — against the reserved-domain
 allowlist at the transport boundary and refuses the send
@@ -1975,6 +1977,8 @@ create_draft(
 - `account_not_found`: `from_account` doesn't match.
 - `file_not_found`: An attachment path doesn't exist.
 - `html_requires_imap`: `body_html` was set but the clean IMAP path couldn't engage (no Keychain opt-in / IMAP credentials). HTML drafts are never silently downgraded to plain text.
+- `send_outcome_unknown` (fork-local): sending over SMTP began, but the server's answer was lost (dropped connection, timeout). It may have been delivered, and it was **not** sent again. Check with a recipient or look in Sent before resending; some providers save no copy there, so a message missing from Sent may still have been delivered.
+- `draft_outcome_unknown` (fork-local): the same, while saving a draft over IMAP. `possible_draft_id` is the id the draft has if it was saved. Look in Drafts before creating it again.
 - `cancelled`: User declined the elicitation prompt (when `send_now=True`).
 - `applescript_error`, `unknown`: Lower-level failures.
 
@@ -2051,6 +2055,9 @@ update_draft(draft_id="161055", body="Final version", send_now=True)
 
 - `draft_not_found`: `draft_id` doesn't match any existing draft.
 - `invalid_draft_id`: `draft_id` failed validation (path traversal, etc.).
+
+`send_outcome_unknown` and `draft_outcome_unknown` also return
+`original_draft_id`: the original draft was kept. Do not send both.
 
 ---
 
@@ -2438,3 +2445,9 @@ Breaking changes will only occur in major versions (1.0.0, 2.0.0, etc.).
   accepted the recipient, not proof of final inbox delivery. A partial result
   must never be retried for the original full recipient list. SMTP teardown
   errors do not discard an already accepted result.
+- On the SMTP and IMAP routes, a lost answer is not a failure.
+  `send_outcome_unknown` and `draft_outcome_unknown` mean the server may have
+  acted; `create_draft` and `update_draft` do not try Mail as a second route,
+  and `update_draft` keeps the original draft. On the AppleScript route a
+  timeout is still reported as `applescript_error`, although Mail may have
+  acted: check Sent and Drafts before repeating it.

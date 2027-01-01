@@ -41,6 +41,7 @@ from .exceptions import (
     MailDraftHtmlUnavailableError,
     MailDraftInvalidIdError,
     MailDraftNotFoundError,
+    MailDraftSaveOutcomeUnknownError,
     MailImapMoveUnsupportedError,
     MailImapRequiredError,
     MailKeychainEntryNotFoundError,
@@ -53,6 +54,7 @@ from .exceptions import (
     MailMoveIncompleteError,
     MailRuleNotFoundError,
     MailSafetyError,
+    MailSendOutcomeUnknownError,
     MailTemplateError,
     MailTemplateExistsError,
     MailTemplateInvalidFormatError,
@@ -5152,7 +5154,36 @@ def _draft_error_response(e: MailDraftError) -> dict[str, Any]:
     return {"success": False, "error": str(e), "error_type": et}
 
 
-def _draft_action_error(op: str, e: Exception) -> dict[str, Any] | None:
+def _unknown_outcome_response(
+    op: str,
+    e: MailSendOutcomeUnknownError | MailDraftSaveOutcomeUnknownError,
+    original_draft_id: str | None,
+) -> dict[str, Any]:
+    """Report, and log as an operation, a send or save that may have happened.
+
+    ``original_draft_id`` is the draft an update was replacing, which is
+    still there."""
+    response: dict[str, Any] = {"success": False, "error": str(e)}
+    if isinstance(e, MailDraftSaveOutcomeUnknownError):
+        response["error_type"] = "draft_outcome_unknown"
+        if e.possible_draft_id:
+            response["possible_draft_id"] = e.possible_draft_id
+    else:
+        response["error_type"] = "send_outcome_unknown"
+    if original_draft_id is not None:
+        response["original_draft_id"] = original_draft_id
+        response["error"] += " The original draft was kept; do not send both."
+    operation_logger.log_operation(
+        op,
+        {k: v for k, v in response.items() if k not in ("success", "error")},
+        "unknown",
+    )
+    return response
+
+
+def _draft_action_error(
+    op: str, e: Exception, *, original_draft_id: str | None = None,
+) -> dict[str, Any] | None:
     """Map a catchable draft-action exception to a response dict.
 
     Returns None if the exception isn't one we model here (caller should
@@ -5170,6 +5201,8 @@ def _draft_action_error(op: str, e: Exception) -> dict[str, Any] | None:
         return {"success": False, "error": str(e), "error_type": "safety_violation"}
     if isinstance(e, FileNotFoundError):
         return {"success": False, "error": str(e), "error_type": "file_not_found"}
+    if isinstance(e, MailSendOutcomeUnknownError | MailDraftSaveOutcomeUnknownError):
+        return _unknown_outcome_response(op, e, original_draft_id)
     if isinstance(e, MailDraftError):
         return _draft_error_response(e)
     if isinstance(e, ValueError):
@@ -5508,6 +5541,21 @@ def _persist_draft_seed(
     )
 
 
+def _persist_new_draft_seed(
+    draft_id: str, seed_kind: str, seed_id: str | None, reply_all: bool, send_now: bool,
+) -> list[str]:
+    """Persist the seed of a draft that is already saved. Returns a warning
+    instead of raising: reporting the whole call as failed would invite a
+    retry, and a second draft."""
+    try:
+        _persist_draft_seed(draft_id, seed_kind, seed_id, reply_all, send_now)
+    except Exception as e:
+        logger.warning("Could not store the seed of draft %s", draft_id, exc_info=True)
+        return [f"The draft was saved, but what it replies to or forwards could not "
+                f"be recorded: {e}. Do not create it again."]
+    return []
+
+
 def _resolve_update_subject_body(
     subject: str | None,
     body: str | None,
@@ -5746,7 +5794,7 @@ async def create_draft(
         )
         draft_id = result.get("draft_id", "")
 
-        _persist_draft_seed(
+        warnings += _persist_new_draft_seed(
             draft_id, seed_kind, seed_id, reply_all, send_now,
         )
 
@@ -6005,7 +6053,7 @@ async def update_draft(
         )
 
     except Exception as e:
-        handled = _draft_action_error("update_draft", e)
+        handled = _draft_action_error("update_draft", e, original_draft_id=draft_id)
         if handled is not None:
             return handled
         logger.exception(f"Unexpected error in update_draft: {e}")

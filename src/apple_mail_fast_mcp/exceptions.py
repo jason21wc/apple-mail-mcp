@@ -285,6 +285,43 @@ class MailDraftHtmlUnavailableError(MailDraftError):
     pass
 
 
+class MailSendOutcomeUnknownError(MailDraftError):
+    """Submitting the message to the SMTP server began but the server's answer
+    was lost (dropped connection, timeout, unreadable reply), so it may have
+    been delivered (fork-local).
+
+    Deliberately not a fallback error: sending the message again by another
+    route could deliver it twice.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The mail server's answer was lost before it confirmed this "
+            "message, so it may or may not have been sent. It was not sent "
+            "again. Check before resending: ask a recipient, or look in Sent. "
+            "A message missing from Sent may still have been delivered, "
+            "because some providers save no copy there."
+        )
+
+
+class MailDraftSaveOutcomeUnknownError(MailDraftError):
+    """Uploading a draft to the IMAP server began but the server's answer was
+    lost (dropped connection or timeout), so it may have been saved
+    (fork-local).
+
+    Deliberately not a fallback error: saving it again through Mail could
+    leave two drafts. ``possible_draft_id`` is the id it has if it was saved.
+    """
+
+    def __init__(self, possible_draft_id: str | None = None) -> None:
+        super().__init__(
+            "The mail server's answer was lost before it confirmed this "
+            "draft, so it may or may not have been saved. It was not saved "
+            "again. Look in Drafts before creating it again."
+        )
+        self.possible_draft_id = possible_draft_id
+
+
 class MailTemplateError(MailError):
     """Base class for email-template errors."""
 
