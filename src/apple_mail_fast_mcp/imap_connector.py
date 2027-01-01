@@ -34,6 +34,7 @@ from datetime import datetime as _datetime
 from datetime import timedelta as _timedelta
 from email import message_from_bytes, policy
 from email.header import decode_header, make_header
+from email.parser import BytesHeaderParser
 from typing import Any, cast
 
 from imapclient import DRAFT, SEEN, IMAPClient
@@ -47,6 +48,7 @@ from .draft_builder import (
 )
 from .exceptions import (
     MailAnchorProbeIncompleteError,
+    MailDraftSaveOutcomeUnknownError,
     MailImapMoveUnsupportedError,
     MailImapTrashNotFoundError,
     MailMessageNotFoundError,
@@ -545,6 +547,12 @@ def _decode_mime_header(raw: bytes | bytearray | str | None) -> str:
         # ValueError: malformed encoded-word. LookupError: charset label the
         # codec registry doesn't know. Either way, return the raw string.
         return s
+
+
+def _header_message_id(raw_message: bytes) -> str | None:
+    """The bare Message-ID a built message carries, or None without one."""
+    headers = BytesHeaderParser(policy=policy.default).parsebytes(raw_message)
+    return _strip_brackets(str(headers.get("Message-ID", ""))) or None
 
 
 def _strip_brackets(s: str) -> str:
@@ -1954,20 +1962,60 @@ class ImapConnector:
         Without them, a draft sent from Mac Mail seconds before another
         message stayed in iCloud Drafts after the send (live test,
         2026-12-10).
+
+        Raises:
+            MailDraftSaveOutcomeUnknownError: The upload began but the
+                server's answer was lost, so the draft may have been saved.
+                The caller must not save it again by another route. imaplib
+                does not say how far the upload got, so a drop early in it
+                counts as unknown too.
+            IMAPClientError / OSError: Nothing was saved: the connection
+                failed earlier, or the server answered NO or BAD.
         """
         marked = with_mail_draft_markers(raw_message)
-        with self._session() as client:
-            folder = self._find_drafts_folder(
-                client
-            ) or self._find_drafts_by_convention(client)
-            if folder is None:
-                raise MailMessageNotFoundError(
-                    f"No Drafts folder found on {self._host} "
-                    f"(no \\Drafts SPECIAL-USE flag and none of "
-                    f"{list(self._CONVENTIONAL_DRAFTS_NAMES)} present)."
+        answer_lost = False
+        saved_in = ""
+        try:
+            with self._session() as client:
+                folder = self._drafts_folder_or_raise(client)
+                try:
+                    client.append(folder, marked, flags=[DRAFT, SEEN])
+                except (OSError, IMAPClientAbortError):
+                    # No answer came back. A NO or BAD answer is a plain
+                    # IMAPClientError. Noted here because an error from
+                    # closing the session can replace this one.
+                    answer_lost = True
+                    raise
+                saved_in = folder
+        except (OSError, IMAPClientError) as exc:
+            if answer_lost:
+                logger.warning(
+                    "Saving a draft on %s: the server's answer was lost; not "
+                    "saving it again", self._host, exc_info=True,
                 )
-            client.append(folder, marked, flags=[DRAFT, SEEN])
-            return folder
+                raise MailDraftSaveOutcomeUnknownError(
+                    _header_message_id(raw_message)
+                ) from exc
+            if not saved_in:
+                raise
+            logger.warning(
+                "Draft saved on %s but closing the session failed; not "
+                "saving it again", self._host, exc_info=True,
+            )
+        return saved_in
+
+    def _drafts_folder_or_raise(self, client: IMAPClient) -> str:
+        """The account's Drafts folder, by SPECIAL-USE flag, then by name."""
+        folder = self._find_drafts_folder(
+            client
+        ) or self._find_drafts_by_convention(client)
+        if folder is None:
+            raise MailMessageNotFoundError(
+                f"No Drafts folder found on {self._host} "
+                f"(no \\Drafts SPECIAL-USE flag and none of "
+                f"{list(self._CONVENTIONAL_DRAFTS_NAMES)} present)."
+            )
+        return folder
 
     def fetch_raw_draft(self, message_id: str) -> bytes:
         """Read one unambiguous saved draft from this account's Drafts folder.

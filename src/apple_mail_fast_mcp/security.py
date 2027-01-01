@@ -33,7 +33,7 @@ class OperationLogger:
         Args:
             operation: Operation name
             parameters: Operation parameters
-            result: Result status (success/failure/cancelled)
+            result: Result status (success/failure/cancelled/partial/unknown)
         """
         entry = {
             "timestamp": datetime.now().isoformat(),

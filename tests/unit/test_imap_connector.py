@@ -5,17 +5,19 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from imapclient.exceptions import IMAPClientError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 from imapclient.response_types import Address, Envelope
 
 from apple_mail_fast_mcp.exceptions import (
     MailAnchorProbeIncompleteError,
+    MailDraftSaveOutcomeUnknownError,
     MailMessageNotFoundError,
 )
 from apple_mail_fast_mcp.imap_connector import (
     _MSGID_SEARCH_CHUNK,
     CONNECT_TIMEOUT_S,
     OPERATION_TIMEOUT_S,
+    ImapConnectionPool,
     ImapConnector,
     _or_message_id_criteria,
 )
@@ -3785,6 +3787,79 @@ class TestAppendDraft:
         conn.append_draft(b"raw-bytes")
 
         assert mock_client.append.call_args[0][0] == "Drafts"
+
+
+    @staticmethod
+    def _client(mock_cls: MagicMock) -> MagicMock:
+        client: MagicMock = mock_cls.return_value
+        client.list_folders.return_value = [((b"\\Drafts",), b"/", "Drafts")]
+        return client
+
+    @pytest.mark.parametrize("pooled", [False, True])
+    @pytest.mark.parametrize(
+        "lost",
+        [
+            TimeoutError("timed out"),
+            ConnectionResetError("reset by peer"),
+            IMAPClientAbortError("command: APPEND => socket error: EOF"),
+        ],
+        ids=lambda e: type(e).__name__,
+    )
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_lost_reply_is_unknown_not_a_failure(self, mock_cls, lost, pooled):
+        """The server may have kept the draft, so the error must not be one
+        the caller answers by saving it again through Mail."""
+        client = self._client(mock_cls)
+        client.append.side_effect = lost
+        pool = ImapConnectionPool() if pooled else None
+        conn = ImapConnector("h", 993, "u@e.com", "pw", pool=pool)
+
+        with pytest.raises(MailDraftSaveOutcomeUnknownError) as caught:
+            conn.append_draft(b"Message-ID: <abc@e.com>\r\nSubject: Hi\r\n\r\nBody\r\n")
+
+        assert caught.value.possible_draft_id == "abc@e.com"
+        client.append.assert_called_once()
+        if pool is not None:
+            assert not pool._cache  # the broken connection is not reused
+
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_clear_refusal_still_propagates(self, mock_cls):
+        """A NO or BAD answer means nothing was saved."""
+        refusal = IMAPClientError("append failed: [OVERQUOTA]")
+        self._client(mock_cls).append.side_effect = refusal
+        with pytest.raises(IMAPClientError) as caught:
+            ImapConnector("h", 993, "u@e.com", "pw").append_draft(b"Subject: Hi\r\n\r\nB")
+        assert caught.value is refusal
+
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_drop_before_the_append_propagates(self, mock_cls):
+        client = self._client(mock_cls)
+        client.list_folders.side_effect = ConnectionResetError("reset by peer")
+        with pytest.raises(ConnectionResetError):
+            ImapConnector("h", 993, "u@e.com", "pw").append_draft(b"Subject: Hi\r\n\r\nB")
+        client.append.assert_not_called()
+
+    LOGOUT_ERRORS = [
+        ConnectionResetError("reset by peer"),
+        IMAPClientError("logout failed: unexpected response"),
+    ]
+
+    @pytest.mark.parametrize("closing", LOGOUT_ERRORS, ids=lambda e: type(e).__name__)
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_logout_failure_does_not_hide_a_lost_reply(self, mock_cls, closing):
+        client = self._client(mock_cls)
+        client.append.side_effect = TimeoutError("timed out")
+        client.logout.side_effect = closing
+        with pytest.raises(MailDraftSaveOutcomeUnknownError):
+            ImapConnector("h", 993, "u@e.com", "pw").append_draft(b"Subject: Hi\r\n\r\nB")
+
+    @pytest.mark.parametrize("closing", LOGOUT_ERRORS, ids=lambda e: type(e).__name__)
+    @patch("apple_mail_fast_mcp.imap_connector.IMAPClient")
+    def test_logout_failure_after_saving_is_not_a_failed_save(self, mock_cls, closing):
+        client = self._client(mock_cls)
+        client.logout.side_effect = closing
+        conn = ImapConnector("h", 993, "u@e.com", "pw")
+        assert conn.append_draft(b"Subject: Hi\r\n\r\nB") == "Drafts"
 
 
 class TestAppendSentCopy:

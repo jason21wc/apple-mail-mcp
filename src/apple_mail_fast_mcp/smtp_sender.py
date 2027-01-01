@@ -31,6 +31,8 @@ from email.message import Message
 from email.policy import default as _default_policy
 from email.utils import parseaddr
 
+from .exceptions import MailSendOutcomeUnknownError
+
 logger = logging.getLogger(__name__)
 
 # Implicit-TLS submission port (RFC 8314). Anything else (587 submission,
@@ -38,6 +40,27 @@ logger = logging.getLogger(__name__)
 _SMTP_SSL_PORT = 465
 
 _DEFAULT_TIMEOUT_S = 30.0
+
+
+def _clearly_refused(exc: Exception) -> bool:
+    """True when ``exc`` proves the server did not take the message.
+
+    smtplib raises these before the message is transmitted, or when the
+    server answers with an error code. Anything else raised while submitting
+    (a dropped connection, a timeout, a reply smtplib cannot parse, which it
+    reports as code -1) leaves the outcome open.
+    """
+    if isinstance(exc, smtplib.SMTPDataError):
+        return 400 <= exc.smtp_code <= 599
+    return isinstance(
+        exc,
+        (
+            smtplib.SMTPSenderRefused,
+            smtplib.SMTPRecipientsRefused,
+            smtplib.SMTPNotSupportedError,
+            smtplib.SMTPHeloError,
+        ),
+    )
 
 
 class SmtpSender:
@@ -116,6 +139,11 @@ class SmtpSender:
         *before* acceptance (connect, AUTH, refused recipient, rejected DATA)
         still propagate so the caller can fall back safely.
 
+        Between those two is a submission whose answer never came back. It may have been delivered, so that raises
+        ``MailSendOutcomeUnknownError``, which the caller must not answer by
+        sending again. smtplib does not say how far a submission got, so a
+        drop during the envelope commands counts as unknown too.
+
         Returns:
             Refused recipients and SMTP status; an empty mapping means all
             recipients were accepted. Partial acceptance must never be retried
@@ -137,7 +165,9 @@ class SmtpSender:
                 Callers that want graceful AppleScript fallback catch this
                 plus ``OSError``.
             OSError: Connection failure (host unreachable, TLS error,
-                timeout) before acceptance.
+                timeout) before submission began.
+            MailSendOutcomeUnknownError: Submission began but the server's
+                answer was lost. Not a fallback signal.
         """
         if not recipients:
             raise ValueError("SMTP send requires at least one recipient")
@@ -150,40 +180,46 @@ class SmtpSender:
         env_from = self._resolve_envelope_from(msg, envelope_from)
 
         context = ssl.create_default_context()
-        accepted = False
-        refused: dict[str, tuple[int, bytes]] = {}
+        implicit_tls = self._port == _SMTP_SSL_PORT
+        refused: dict[str, tuple[int, bytes]] | None = None  # set once accepted
+        unknown: MailSendOutcomeUnknownError | None = None
         try:
-            if self._port == _SMTP_SSL_PORT:
-                with smtplib.SMTP_SSL(
+            with (
+                smtplib.SMTP_SSL(
                     self._host, self._port, timeout=self._timeout, context=context
-                ) as client:
-                    refused = self._authenticate_and_send(client, msg, recipients, env_from)
-                    accepted = True
-            else:
-                with smtplib.SMTP(
-                    self._host, self._port, timeout=self._timeout
-                ) as client:
+                )
+                if implicit_tls
+                else smtplib.SMTP(self._host, self._port, timeout=self._timeout)
+            ) as client:
+                if not implicit_tls:
                     client.ehlo()
                     client.starttls(context=context)
                     client.ehlo()
+                try:
                     refused = self._authenticate_and_send(client, msg, recipients, env_from)
-                    accepted = True
+                except MailSendOutcomeUnknownError as exc:
+                    # Held until the session is closed: an error from closing
+                    # it would otherwise replace this one and read as a plain
+                    # failure, which the caller answers by sending again.
+                    unknown = exc
         except (smtplib.SMTPException, OSError):
-            # Not yet accepted → a real send failure; propagate so the caller
-            # falls back to AppleScript. Already accepted → the message is
-            # out; the only thing left to fail is session teardown (e.g. a
+            # Not yet handed over, or clearly refused → a real send failure;
+            # propagate so the caller falls back to AppleScript. Otherwise
+            # the only thing left to fail is session teardown (e.g. a
             # non-221 QUIT surfaced by ``SMTP.__exit__``). Swallow it — a
             # duplicate AppleScript send would otherwise follow (PR #404).
-            if not accepted:
+            if refused is None and unknown is None:
                 raise
             logger.warning(
-                "SMTP message accepted by %s but session teardown failed; "
-                "not retrying, to avoid a duplicate send",
+                "SMTP session teardown with %s failed after the message was "
+                "handed over; not retrying, to avoid a duplicate send",
                 self._host,
                 exc_info=True,
             )
 
-        return refused
+        if unknown is not None:
+            raise unknown
+        return refused or {}
 
     def _resolve_envelope_from(self, msg: Message, override: str | None) -> str:
         """Resolve the envelope ``MAIL FROM`` address (issue #322 / PR #404).
@@ -229,9 +265,25 @@ class SmtpSender:
         (``envelope_from``) are passed as two distinct values — see
         :meth:`send` for why they legitimately differ. ``RCPT TO`` is the
         caller-supplied recipient list.
+
+        Raises ``MailSendOutcomeUnknownError`` when submission began and the
+        server's answer was lost.
         """
         client.login(self._email, self._password)
-        refused = client.send_message(msg, from_addr=envelope_from, to_addrs=recipients)
+        try:
+            refused = client.send_message(
+                msg, from_addr=envelope_from, to_addrs=recipients
+            )
+        except (smtplib.SMTPException, OSError) as exc:
+            if _clearly_refused(exc):
+                raise
+            logger.warning(
+                "SMTP submission to %s: the server's answer was lost; not "
+                "sending again",
+                self._host,
+                exc_info=True,
+            )
+            raise MailSendOutcomeUnknownError() from exc
         logger.debug(
             "SMTP send via %s:%d as %s to %d recipient(s)",
             self._host,

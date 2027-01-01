@@ -19,6 +19,7 @@ from apple_mail_fast_mcp.exceptions import (
     MailAppleScriptError,
     MailDraftInvalidIdError,
     MailDraftNotFoundError,
+    MailDraftSaveOutcomeUnknownError,
     MailImapMoveUnsupportedError,
     MailImapTrashNotFoundError,
     MailKeychainAccessDeniedError,
@@ -26,6 +27,7 @@ from apple_mail_fast_mcp.exceptions import (
     MailMailboxNotFoundError,
     MailMessageNotFoundError,
     MailSafetyError,
+    MailSendOutcomeUnknownError,
 )
 from apple_mail_fast_mcp.mail_connector import (
     AppleMailConnector,
@@ -10266,3 +10268,50 @@ class TestScopedBulkResolution:
         find.assert_not_called()
         run.assert_not_called()
         imap_move.assert_not_called()
+
+
+@pytest.mark.parametrize("seed", ["new", "reply"])
+def test_lost_smtp_reply_does_not_send_again_through_mail(monkeypatch, seed):
+    """The server may already have the message, so handing it to Mail as well
+    could deliver it twice."""
+    connector = AppleMailConnector()
+    TestSmtpSendPath()._configure_smtp(connector, monkeypatch)
+    monkeypatch.setattr(
+        connector, "_build_reply_forward_mime",
+        lambda **k: ("<r@x.test>", b"From: me@x.test\r\n\r\nhi", ["a@example.com"]),
+    )
+    with patch.object(connector, "_run_applescript") as applescript, \
+         patch("apple_mail_fast_mcp.smtp_sender.smtplib.SMTP") as smtp:
+        client = smtp.return_value.__enter__.return_value
+        client.send_message.side_effect = smtplib.SMTPServerDisconnected("closed")
+        with pytest.raises(MailSendOutcomeUnknownError):
+            connector.create_draft(
+                seed=seed, seed_id="orig@x.test" if seed == "reply" else None,
+                to=["a@example.com"], subject="test", body="body",
+                from_account="TestAccount", send_now=True,
+            )
+    applescript.assert_not_called()
+    client.send_message.assert_called_once()
+
+
+@pytest.mark.parametrize("seed", ["new", "reply"])
+def test_lost_append_reply_does_not_save_again_through_mail(monkeypatch, seed):
+    connector = AppleMailConnector()
+    TestSmtpSendPath()._configure_smtp(connector, monkeypatch)
+    monkeypatch.setattr(
+        connector, "_build_reply_forward_mime",
+        lambda **k: ("<r@x.test>", b"Message-ID: <r@x.test>\r\n\r\nhi", ["a@example.com"]),
+    )
+    with patch.object(connector, "_run_applescript") as applescript, \
+         patch("apple_mail_fast_mcp.imap_connector.IMAPClient") as imap:
+        imap.return_value.list_folders.return_value = [((b"\\Drafts",), b"/", "Drafts")]
+        imap.return_value.append.side_effect = TimeoutError("timed out")
+        with pytest.raises(MailDraftSaveOutcomeUnknownError) as caught:
+            connector.create_draft(
+                seed=seed, seed_id="orig@x.test" if seed == "reply" else None,
+                to=["a@example.com"], subject="test", body="body",
+                from_account="TestAccount",
+            )
+    assert caught.value.possible_draft_id
+    applescript.assert_not_called()
+    imap.return_value.append.assert_called_once()
